@@ -1,0 +1,65 @@
+{
+  "title": "Fysik 7 • Vad är jag?",
+  "boards": [
+    {
+      "answer": "Mikrovågsugn",
+      "clues": [
+        "Jag använder släktingar till de vågor som bär din wifi-signal.",
+        "En tallrik kan vara sval när det som ligger på den är hett.",
+        "Det finns ett metallnät i mitt fönster.",
+        "Hos mig kan gårdagens pasta snurra ett par varv.",
+        "Jag står ofta på köksbänken och piper när maten är varm."
+      ]
+    },
+    {
+      "answer": "Glasögon",
+      "clues": [
+        "Jag ändrar riktningen på ljus som redan är på väg mot dig.",
+        "Två personer som byter med varandra kan båda få det sämre.",
+        "Jag kan göra texten längst bak i klassrummet tydligare.",
+        "Jag kan imma igen när du kommer in från kylan.",
+        "Jag vilar på näsan och har ofta två skalmar bakom öronen."
+      ]
+    },
+    {
+      "answer": "Cykel",
+      "clues": [
+        "Om marken blev helt friktionsfri skulle mina bromsar kunna fungera perfekt och ändå inte få stopp på mig.",
+        "Jag kan stå helt stilla medan min bakre del snurrar, om du lyfter mig lite.",
+        "En kedja flyttar ofta kraften från mitten av mig till bakhjulet.",
+        "Du kan ändra hur tungt det är att trampa genom att växla.",
+        "Jag har styre, sadel och två hjul. Glöm inte hjälmen!"
+      ]
+    },
+    {
+      "answer": "Hörlurar",
+      "clues": [
+        "Inuti mig finns små delar som rör sig fram och tillbaka tusentals gånger i sekunden när jag spelar en hög ton.",
+        "Vissa av oss skapar ljud för att göra det tystare.",
+        "Jag brukar ha en högerdel och en vänsterdel.",
+        "Jag kan låta hela bussen slippa din spellista.",
+        "Du sätter mig i eller över öronen för att lyssna på musik."
+      ]
+    },
+    {
+      "answer": "Kylskåp",
+      "clues": [
+        "Jag gör faktiskt köket lite varmare när jag arbetar.",
+        "Min uppgift är att flytta värme från en plats till en annan.",
+        "Jag brukar surra en stund och sedan ta paus.",
+        "Om dörren står öppen länge får jag jobba extra hårt.",
+        "Mjölken står ofta hos mig, några grader över noll."
+      ]
+    },
+    {
+      "answer": "Ficklampa",
+      "clues": [
+        "Jag fungerar även när hela kvarteret har strömavbrott.",
+        "Med mig kan du få din hand att se jättestor ut på väggen.",
+        "Du ser tydligare var min stråle går om det är dimma.",
+        "Jag har ofta batterier och en lysdiod.",
+        "Du håller mig i handen för att lysa upp en mörk stig."
+      ]
+    }
+  ]
+}

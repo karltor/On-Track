@@ -78,6 +78,7 @@ export function getEditData() { return editData; }
 export function setEditData(data) { editData = data; }
 
 window.showToast = (msg, icon = "✨") => {
+    if(document.documentElement.hasAttribute("data-quick"))return;
     const t = document.getElementById('toast');
     document.getElementById('toastMsg').innerText = msg;
     document.getElementById('toastIcon').innerText = icon;
@@ -581,8 +582,7 @@ window.deleteBoard = (index) => {
 // ==========================================
 // STARTA SESSION
 // ==========================================
-window.startSession = async (index) => {
-    const selectedBoard = boards[index];
+window.startSession = async (index, selectedBoard = boards[index]) => {
     const pin = Math.floor(1000 + Math.random() * 9000).toString();
 
     const publicBoards = selectedBoard.boards.map(b => ({ clues: b.clues }));
@@ -607,8 +607,10 @@ window.startSession = async (index) => {
         await batch.commit();
 
         localStorage.setItem(`pa_sparet_admin_${pin}`, 'true');
-        window.location.href = `host.html?session=${pin}`;
+        if (quickStart) location.replace('host.html?session='+pin);
+        else window.location.href = 'host.html?session='+pin;
     } catch (error) {
+        if(quickStart) throw error;
         console.error("startSession error:", error);
         window.showToast(`Fel: ${error.code || error.message}`, "❌");
     }
@@ -624,8 +626,11 @@ window.addEventListener('beforeunload', (e) => {
     }
 });
 
-// Kör igång allting vid start
+const quickStart = document.documentElement.hasAttribute('data-quick');
+if(!quickStart){
 loadBoards();
 loadDefaultPackages(); 
 checkSharedLink();
 window.setView('welcome');
+
+}

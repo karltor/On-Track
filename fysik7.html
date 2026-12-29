@@ -1,0 +1,20 @@
+<!doctype html><html lang="sv" data-quick><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>På rätt spår</title>
+<style>body{background:#fffcf5;color:#10273c;text-align:center;padding-top:25vh;font:24px system-ui}button{font:inherit;padding:.6em 1em;border:0;border-radius:12px;background:#ffbc74;cursor:pointer}</style>
+<h1>På rätt spår</h1><p id="msg">Förbereder spelet…</p><button hidden>Starta spelet</button>
+<script type="module">
+const btn=document.querySelector('button'),msg=document.querySelector('#msg');
+async function start(){
+ btn.hidden=true;msg.textContent='Öppnar lobbyn…';
+ try{
+ const [mod,r]=await Promise.all([import('./admin.js?quick=1'),fetch('./vardagsfysik.json')]);
+ if(!r.ok)throw Error();
+ const pack=await r.json();
+ if(!pack.boards?.length)throw Error();
+ await window.startSession(null,pack)
+ }catch{msg.textContent='Kunde inte öppna lobbyn. Kontrollera anslutningen och försök igen.';btn.hidden=false}
+}
+btn.onclick=start;
+if(Date.now()-Number(sessionStorage.getItem('fysik7-start'))<30000){
+ sessionStorage.removeItem('fysik7-start');start()
+}else{msg.textContent='Vardagsfysik';btn.hidden=false}
+</script></html>
