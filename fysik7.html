@@ -6,7 +6,7 @@ const btn=document.querySelector('button'),msg=document.querySelector('#msg');
 async function start(){
  btn.hidden=true;msg.textContent='Öppnar lobbyn…';
  try{
- const [mod,r]=await Promise.all([import('./admin.js?quick=1'),fetch('./vardagsfysik.json')]);
+ const [mod,r]=await Promise.all([import('./admin.js?quick=2'),fetch('./vardagsfysik.json',{cache:'no-cache'})]);
  if(!r.ok)throw Error();
  const pack=await r.json();
  if(!pack.boards?.length)throw Error();

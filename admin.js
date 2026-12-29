@@ -152,6 +152,16 @@ function findIdenticalBoardIndex(candidate) {
     return boards.findIndex(b => packetFingerprint(b) === fp);
 }
 
+// Snabbstart saknar sidopanel. Läs den senaste listan precis före tillägget.
+function rememberQuickPackage(pack) {
+    const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '[]');
+    if (!Array.isArray(saved)) throw Error('Ogiltig paketlista');
+    boards = saved;
+    if (findIdenticalBoardIndex(pack) !== -1) return;
+    boards.push(pack);
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(boards));
+}
+
 async function checkSharedLink() {
     const urlParams = new URLSearchParams(window.location.search);
     const shareId = urlParams.get('share');
@@ -583,6 +593,7 @@ window.deleteBoard = (index) => {
 // STARTA SESSION
 // ==========================================
 window.startSession = async (index, selectedBoard = boards[index]) => {
+    if (quickStart) rememberQuickPackage(selectedBoard);
     const pin = Math.floor(1000 + Math.random() * 9000).toString();
 
     const publicBoards = selectedBoard.boards.map(b => ({ clues: b.clues }));
@@ -628,6 +639,15 @@ window.addEventListener('beforeunload', (e) => {
 
 const quickStart = document.documentElement.hasAttribute('data-quick');
 if(!quickStart){
+window.addEventListener('storage', e => {
+    if (e.key !== STORAGE_KEY || !e.newValue) return;
+    const updated = JSON.parse(e.newValue);
+    if (Array.isArray(updated) && updated.length > boards.length &&
+        boards.every((b,i)=>packetFingerprint(b)===packetFingerprint(updated[i]))) {
+        boards=updated;
+        renderSidebar();
+    }
+});
 loadBoards();
 loadDefaultPackages(); 
 checkSharedLink();
