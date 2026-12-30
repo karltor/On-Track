@@ -20,6 +20,8 @@ Chrome kör sidornas riktiga JavaScript mot en lokal testdubbel. Den matar in do
 * En spelare som aldrig svarar ska få nästa fråga även när facitsteget helt saknas hos spelaren. En ny ledtråd inom samma fråga ska behålla det pågående svaret och markörens position.
 * En fördröjd gissning efter facit ska avvisas. Vid ett avvisat svar får spelaren behålla sin text på samma fråga.
 * Dubbla klick, en gammal flik och en återanvänd PIN-kod får inte flytta spelet två steg eller öppna fel omgång via en nygenererad elevlänk.
+* Läraren ser varje bekräftat spelsteg direkt, även om samma ändring kommer sent via lyssnaren. Fördröjda händelser får inte flytta spelet bakåt.
+* Meddelanden om uppkopplingen ska inte flytta sidans innehåll, ta fokus eller kräva något klick. Korta avbrott under 1,5 sekunder visas inte.
 * Omladdning ska invänta sparad inloggning och spelardokument. En elev som ansluter sent tilldelas reservlaget. Namnlistan uppdateras vid nästa ordinarie spelsteg.
 * Endast låsta svar ger poäng. Exakta svar jämförs lokalt vid facit. Manuella beslut skrivs till spelardokumentet. Slutresultatet kommer från en gemensam beräkning på lärarsidan.
 * Spelare får inte ansluta efter sista facit. Lärarfliken raderar speldata fem sekunder efter bekräftat slutresultat eller när läraren klickar på knappen för att gå tillbaka. Fliken måste vara kvar och ha kontakt med Firestore för att städningen ska lyckas.
@@ -41,7 +43,9 @@ För en lyckad körning utan omförsök, extra lagändringar, upplåsningar elle
 
 Båda versionerna raderar i detta fall 32 dokument efter spelet.
 
-Den nya koden kontrollerar både session och spelare i en transaktion när eleven går med, låser eller låser upp ett svar. Det ger normalt två dokumentläsningar per sådant försök. Lärarens spelsteg läser sessionen en gång per transaktionsförsök. Vid avslut hämtar läraren hela spelarlistan en gång för alla. Eleverna lyssnar på sessionen och sitt eget dokument. De hämtar aldrig klassens spelardokument, varken i lobbyn eller vid slutresultatet. En utebliven gissning kräver ingen elevskrivning eller extra kontrollfråga.
+När en ny elev går med läser transaktionen sessionen. Vid ett nytt försök med ett sparat spelar-id kontrolleras även spelardokumentet. Att låsa eller låsa upp ett svar kräver normalt två dokumentläsningar per försök. Lärarens spelsteg läser sessionen en gång per transaktionsförsök. Vid avslut hämtar läraren hela spelarlistan en gång för alla. Eleverna lyssnar på sessionen och sitt eget dokument. De hämtar aldrig klassens spelardokument, varken i lobbyn eller vid slutresultatet. En utebliven gissning kräver ingen elevskrivning eller extra kontrollfråga.
+
+Lärarvyn använder Firestores långa HTTP-förfrågningar för att undvika att nätverket buffrar uppdateringar. Om läraren återvänder till ett tomt väntrum får lyssnaren 650 ms på sig. Är det fortfarande tomt gör lärarvyn högst en extra hämtning av spelarlistan per sidladdning via Firestore Lite. Det kan kosta en läsning för en tom lista eller en per returnerat dokument. Det finns ingen återkommande kontroll.
 
 Antalet fakturerade läsningar påverkas också av lyssnare, regelkontroller, samtidiga ändringar och återanslutningar. Se [Firestores prisbeskrivning](https://firebase.google.com/docs/firestore/pricing).
 

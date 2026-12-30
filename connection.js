@@ -30,19 +30,40 @@ export async function ensureUser(auth) {
     }
 }
 
+// En enda, klickgenomsläpplig notis utanför sidans layout.
+let toastTimer;
+export function showToast(message) {
+    const toast = document.getElementById('toast');
+    clearTimeout(toastTimer);
+    toast.textContent = message;
+    toast.hidden = false;
+    const hide = () => {
+        if (toast.textContent === message) toast.hidden = true;
+    };
+    toastTimer = setTimeout(hide, 3500);
+    return hide;
+}
+
 // En lyssnare per källa. Firestore sköter återanslutningen själv.
 // Cache och lokala skrivningar får aldrig driva ett nytt spelsteg.
 export function connection(auth, start, onStop) {
-    const status = document.getElementById('network');
     const subs = new Set();
     const waiting = new Set();
     let stopped = false;
-    let busy = '';
+    let delay, hideNotice;
+    function clearNotice() {
+        clearTimeout(delay);
+        delay = null;
+        hideNotice?.();
+        hideNotice = null;
+    }
     function paint() {
         if (stopped) return;
-        status.textContent = !navigator.onLine || waiting.size
-            ? 'Väntar på kontakt med spelet…' : busy;
-        status.hidden = !status.textContent;
+        if (navigator.onLine && !waiting.size) return clearNotice();
+        // Visa ingenting för normala anslutningar eller korta avbrott.
+        if (!delay) delay = setTimeout(() => {
+            hideNotice = showToast('Väntar på kontakt med spelet…');
+        }, 1500);
     }
     function stop() {
         if (stopped) return;
@@ -51,7 +72,7 @@ export function connection(auth, start, onStop) {
         subs.clear();
         window.removeEventListener('online', paint);
         window.removeEventListener('offline', paint);
-        status.hidden = true;
+        clearNotice();
         onStop?.();
     }
     function fail(error) {
@@ -95,7 +116,6 @@ export function connection(auth, start, onStop) {
     }).catch(fail);
     return {
         watch, stop, fail,
-        busy(text) { busy = text; paint(); },
         get stopped() { return stopped; },
         get ready() { return !stopped && navigator.onLine && waiting.size === 0; }
     };

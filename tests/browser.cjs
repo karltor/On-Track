@@ -9,6 +9,10 @@ const origin = 'https://ontrack.test/';
 const sdk = `
 export const initializeApp = () => ({});
 export const getFirestore = () => ({path:''});
+export const initializeFirestore = (app,settings) => {
+    mock.settings = settings;
+    return getFirestore();
+};
 export const getAuth = () => window.mock.auth;
 export const getFunctions = () => ({});
 export const initializeAppCheck = () => {};
@@ -89,7 +93,7 @@ export function runTransaction(db, body) {
                 }
             }
         }
-        mock.publish(changed);
+        if (!mock.delayEcho) mock.publish(changed);
         return result;
     })();
 }
@@ -112,7 +116,10 @@ async function open(browser, pageName, uid, data=initial, options={}) {
     page.setDefaultTimeout(4500);
     page.errors = [];
     page.on('pageerror', e => page.errors.push(e.message));
-    page.on('dialog', d=>d.accept());
+    page.on('dialog', d=>{
+        page.errors.push('Oväntad dialog: '+d.message());
+        return d.dismiss();
+    });
     await page.route('**/*', route => {
         const url = new URL(route.request().url());
         if (url.hostname === 'www.gstatic.com') return route.fulfill({contentType:'text/javascript',body:sdk});
@@ -172,7 +179,8 @@ test('klassrum med avbrott och fördröjda händelser', {timeout:75000}, async t
     t.after(()=>browser.close());
     const host=await open(browser,'host.html','teacher',initial,{hold:[answers]});
     await host.waitForFunction(()=>mock.attached.length===3);
-    assert.equal(await host.locator('#teamSize').count(),0);
+    await show(host,'Laginställningar');
+    assert.equal(await host.locator('#teamSize').count(),1);
     await host.evaluate(ref=>mock.publish([ref]),answers);
     await show(host,'Laginställningar');
     const a=await open(browser,'play.html','alice',initial,{guest:true});
@@ -256,7 +264,7 @@ test('klassrum med avbrott och fördröjda händelser', {timeout:75000}, async t
     console.log('Transaktionsläsningar och skrivningar före städning (värd, Alice, Bob)',stats);
     // Värd: lag, start, ledtråd, facit, rättning, nästa, facit, slut.
     // Alice: gå med, lås, öppna, lås. Bob: gå med, lås, avvisad efter facit.
-    assert.deepEqual(stats,[[8,8],[8,4],[5,2]]);
+    assert.deepEqual(stats,[[8,8],[7,4],[4,2]]);
     await host.waitForFunction(()=>!mock.data['sessions/1234'],null,{timeout:8000});
     assert.deepEqual(await state(host),{});
 });
@@ -311,9 +319,11 @@ test('omladdning, sena anslutningar och avslutade lyssnare', {timeout:60000}, as
     await show(h,'Nästa ledtråd');
     await h.evaluate(ref=>{
         mock.data[ref].currentBoardIndex=1;
+        mock.data[ref].revision++;
         return nextClue();
     },session);
     assert.equal(await count(h),0);
+    await show(h,'Andra 1');
     await h.evaluate(ref=>{
         mock.data[ref].gameState='finished';
         mock.publish([ref],{hasPendingWrites:true});
@@ -352,4 +362,107 @@ test('spelstart, upptagen PIN, dubbla klick och snabbstart', {timeout:50000},asy
     const saved=await p.evaluate(()=>JSON.parse(localStorage.getItem('pa_sparet_saved_boards')));
     assert.equal(saved.filter(b=>b.title.includes('Fysik 7')).length,1);
     assert.deepEqual(p.errors,[]);
+});
+
+test('snabba klick fungerar innan lyssnaren hunnit ikapp och inga notiser flyttar innehåll', {timeout:45000}, async t=>{
+    const browser=await chromium.launch({channel:process.env.CHROME_CHANNEL || 'chrome'});
+    t.after(()=>browser.close());
+    const data=structuredClone(initial);
+    const game=data[session];
+    game.gameState='playing';
+    game.teams=[{id:'one',name:'Lag 1',color:'#384867'}];
+    game.roster={me:{teamId:'one',name:'Test'}};
+    data[players+'/me']={name:'Test',uid:'test',teamId:null,banned:false,answers:{}};
+    const h=await open(browser,'host.html','teacher',data);
+    await show(h,'Första 1');
+    assert.equal(await h.evaluate(()=>mock.settings.experimentalForceLongPolling),true);
+    await h.evaluate(()=>{mock.delayEcho=true;});
+    for (let i=2;i<=5;i++) {
+        await h.evaluate(()=>Promise.all([nextClue(),nextClue()]));
+        await show(h,'Första '+i);
+        assert.equal(await count(h),i-1);
+        assert.ok(await h.locator('#toast').isHidden());
+    }
+    // Försenad gammal händelse följd av en dubblett av den nya.
+    await h.evaluate(ref=>{
+        const current=mock.data[ref];
+        mock.data[ref]={...current,revision:1,currentClueIndex:1};
+        mock.publish([ref]);
+        mock.data[ref]=current;
+        mock.publish([ref]);
+    },session);
+    await show(h,'Första 5');
+    await hostAction(h,'revealAnswer');
+    await hostAction(h,'nextQuestion');
+    await show(h,'Andra 1');
+    await h.evaluate(()=>{mock.reject=true;});
+    await hostAction(h,'nextClue');
+    await show(h,'Andra 1');
+    assert.match(await h.locator('#toast').innerText(),/sparades inte/);
+    const p=await open(browser,'play.html','test',data,{id:'me'});
+    await show(p,'Första 1');
+    await p.fill('#answerInput','En gissning');
+    const measure=page=>page.evaluate(()=>{
+        const {x,y,width,height}=document.getElementById('app').getBoundingClientRect();
+        return [x,y,width,height,document.activeElement.id];
+    });
+    await Promise.all([h,p].map(async page=>{
+        assert.equal(await page.locator('#network').count(),0);
+        const before=await measure(page);
+        await page.evaluate(ref=>{
+            mock.publish([ref],{fromCache:true});
+            mock.publish([ref]);
+        },session);
+        assert.deepEqual(await measure(page),before);
+        await page.evaluate(ref=>mock.publish([ref],{fromCache:true}),session);
+        await page.waitForFunction(()=>document.getElementById('toast').textContent.includes('Väntar'));
+        assert.deepEqual(await measure(page),before);
+        assert.deepEqual(await page.locator('#toast').evaluate(el=>[
+            getComputedStyle(el).position,getComputedStyle(el).pointerEvents,el.hidden
+        ]),['fixed','none',false]);
+        await page.evaluate(ref=>mock.publish([ref]),session);
+        assert.ok(await page.locator('#toast').isHidden());
+        assert.deepEqual(page.errors,[]);
+    }));
+    assert.equal(await p.inputValue('#answerInput'),'En gissning');
+    assert.equal(await count(h),6);
+});
+
+test('tom lärarflik hämtar en saknad elev en gång medan ordinarie händelser är försenade', {timeout:45000}, async t=>{
+    const browser=await chromium.launch({channel:process.env.CHROME_CHANNEL || 'chrome'});
+    t.after(()=>browser.close());
+    const h=await open(browser,'host.html','teacher',initial,{hold:[answers]});
+    await show(h,'Väntrum (0)');
+    const focus=()=>h.evaluate(()=>{
+        window.dispatchEvent(new Event('blur'));
+        window.dispatchEvent(new Event('focus'));
+    });
+    await h.evaluate(ref=>{
+        mock.data[ref]={uid:'test',name:'test',answers:{},banned:false,teamId:null};
+    },players+'/one');
+    await focus();
+    await focus();
+    await show(h,'Väntrum (1)');
+    await show(h,'test');
+    await h.evaluate(ref=>[...mock.active].find(sub=>sub.ref.path===ref).send({}),players);
+    await show(h,'Väntrum (1)');
+    await h.evaluate(({players,answers})=>mock.publish([players,answers]),{players,answers});
+    await focus();
+    await h.waitForTimeout(800);
+    assert.deepEqual(await h.evaluate(()=>[mock.queries,mock.writes.length,mock.active.size]),[[players],0,2]);
+    assert.deepEqual(h.errors,[]);
+
+    // Vanligt fall: lyssnaren hinner leverera före reservhämtningen.
+    const live=await open(browser,'host.html','teacher');
+    await show(live,'Väntrum (0)');
+    await live.evaluate(ref=>{
+        window.dispatchEvent(new Event('blur'));
+        window.dispatchEvent(new Event('focus'));
+        mock.data[ref]={uid:'test',name:'test',answers:{},banned:false,teamId:null};
+        mock.publish([ref]);
+    },players+'/one');
+    await show(live,'Väntrum (1)');
+    await live.waitForTimeout(800);
+    assert.deepEqual(await live.evaluate(()=>mock.queries),[]);
+    assert.deepEqual(live.errors,[]);
 });
