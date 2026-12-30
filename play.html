@@ -9,6 +9,7 @@
 </head>
 <body class="bg-slate-900 text-white min-h-screen font-sans flex flex-col selection:bg-amber-500 selection:text-slate-900 overflow-x-hidden relative">
 
+    <div id="network" role="status" hidden class="sticky top-0 z-[110] bg-amber-200 text-slate-950 text-center px-3 py-2 font-bold"></div>
     <div id="unlockModal" class="fixed inset-0 bg-slate-900/90 backdrop-blur-sm z-50 hidden flex-col items-center justify-center p-4">
         <div class="bg-slate-800 border-2 border-amber-500 rounded-3xl p-8 max-w-md w-full shadow-[0_0_50px_rgba(245,158,11,0.2)] transform transition-all text-center">
             <div class="text-6xl mb-4 animate-bounce">⚠️</div>
@@ -35,12 +36,14 @@
 
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/12.10.0/firebase-app.js";
-        import { getFirestore, doc, collection, onSnapshot, addDoc, updateDoc, getDocs } from "https://www.gstatic.com/firebasejs/12.10.0/firebase-firestore.js";
-        import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/12.10.0/firebase-auth.js";
-        
+        import { getFirestore, doc, collection, runTransaction } from "https://www.gstatic.com/firebasejs/12.10.0/firebase-firestore.js";
+        import { getAuth } from "https://www.gstatic.com/firebasejs/12.10.0/firebase-auth.js";
+        import { connection } from './connection.js';
+        import { POINTS, acceptsPlayers, sameTurn, assigned, grade, answerPatch } from './game.js';
+
         // Import Minigame logic
         import { startMinigame, stopMinigame, toggleSwitch } from './minigame.js';
-        
+
         // Expose toggleSwitch to the global scope for the HTML onclick handler
         window.toggleSwitch = toggleSwitch;
 
@@ -65,384 +68,200 @@
 
         const urlParams = new URLSearchParams(window.location.search);
         const sessionPin = urlParams.get('session');
-        let playerId = localStorage.getItem(`pa_sparet_player_${sessionPin}`);
-
+        const gameId = urlParams.get('game');
+        const validPin = /^\d{4}$/.test(sessionPin);
+        const sessionRef = validPin && doc(db, 'sessions', sessionPin);
+        const playerKey = `pa_sparet_player_${sessionPin}`;
+        let playerId = localStorage.getItem(playerKey);
+        let sessionData = null;
+        let playerData = null;
+        let finalResults = null;
+        let allPlayers = [];
+        let unsubscribeMe = null;
+        let joining = false;
+        let pendingBoard = null;
+        let unlockBoard = null;
+        let lastView = null;
+        let toastTimer;
         window.showToast = (msg, icon = "✨") => {
             const t = document.getElementById('toast');
             document.getElementById('toastMsg').innerText = msg;
             document.getElementById('toastIcon').innerText = icon;
             t.classList.remove('translate-y-24', 'opacity-0');
-            setTimeout(() => t.classList.add('translate-y-24', 'opacity-0'), 3500);
+            clearTimeout(toastTimer);
+            toastTimer = setTimeout(() => t.classList.add('translate-y-24', 'opacity-0'), 3500);
         };
 
-        if (!sessionPin) {
-            document.getElementById('app').innerHTML = '<h1 class="text-center text-red-400 font-bold text-xl">Ingen PIN-kod angiven i länk.</h1>';
-        }
-
-        let sessionData = null;
-        let allPlayers = [];
-        let playerData = null;
-        let finalResults = null;
-        const POINTS = [10, 8, 6, 4, 2];
-
-        // Lyssnarhantering (split för att banta reads):
-        // - collection(...players) är DYR: varje write av en elev triggar 1 read per
-        //   elev som lyssnar. Därför attach:ad BARA under 'lobby' och 'finished'
-        //   (då eleven faktiskt behöver se hela laget).
-        // - Under 'playing' och 'revealing' lyssnar eleven bara på sitt eget dokument.
-        //   All fan-out mellan elever försvinner.
-        let unsubCollection = null;
-        let unsubOwnDoc = null;
-        // Senast hanterade ping-request så vi bara svarar på nya pingningar
-        // (null = första snapshot, skippa första gången så vi inte svarar på gammalt)
-        let lastSeenPing = null;
-
-        // --- FIREBASE SYNC ---
-        // Robust anonym auth med timeout & retry. På vissa iPhones (iOS Safari
-        // privatläge/ITP, äldre modeller, dålig täckning) kan signInAnonymously
-        // hänga tyst utan att rejecta. Utan timeout fastnar eleven på
-        // "Väntar på anslutning..." och måste ladda om sidan manuellt för att
-        // komma in.
-        async function ensureAuthWithRetry() {
-            const TIMEOUT_MS = 7000;
-            const MAX_ATTEMPTS = 3;
-            let lastErr = null;
-            for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-                try {
-                    return await Promise.race([
-                        signInAnonymously(auth),
-                        new Promise((_, reject) => setTimeout(
-                            () => reject(new Error('auth-timeout')), TIMEOUT_MS))
-                    ]);
-                } catch (err) {
-                    lastErr = err;
-                    console.warn(`Anonym auth misslyckades (försök ${attempt}/${MAX_ATTEMPTS}):`, err);
-                    if (attempt < MAX_ATTEMPTS) {
-                        await new Promise(r => setTimeout(r, 600 * attempt));
-                    }
-                }
-            }
-            throw lastErr;
-        }
-
-        const authReady = ensureAuthWithRetry().catch(err => {
-            console.error("Anonym inloggning misslyckades efter alla försök:", err);
-            showToast("Kunde inte ansluta. Ladda om sidan eller prova annan webbläsare.", "❌");
-            // Render reload-prompt i stället för att lämna eleven på loading-spinner
-            const appEl = document.getElementById('app');
-            if (appEl && !sessionData) {
-                appEl.innerHTML = `
-                    <div class="text-center max-w-md mx-auto py-16">
-                        <h1 class="text-3xl font-black text-red-400 mb-4">Kunde inte ansluta</h1>
-                        <p class="text-slate-400 mb-6">Anslutningen tog för lång tid. Ladda om sidan för att försöka igen.</p>
-                        <button onclick="location.reload()" class="bg-amber-500 hover:bg-amber-400 text-slate-900 font-black text-lg py-3 px-6 rounded-xl shadow-lg">Ladda om sidan</button>
-                    </div>
-                `;
-            }
-            throw err;
-        });
-        // När auth resolvar - aktivera join-knappen *in place* istället för att
-        // re-rendera hela lobbyn. På iOS Safari river innerHTML-swap namninputen
-        // och tappar tangentbordsfokus, så eleven kan skriva utan att tecken syns.
-        authReady.then(() => {
-            const btn = document.getElementById('joinBtn');
-            if (btn && btn.disabled && btn.innerText === "Väntar på anslutning...") {
-                btn.disabled = false;
-                btn.innerText = "Gå med i spelet";
-            }
-        }).catch(() => {});
-        onAuthStateChanged(auth, (user) => {
-            if (user && sessionPin) startListeners();
+        if (!validPin) document.getElementById('app').textContent = 'Ogiltig PIN-kod i länken.';
+        const net = validPin && connection(auth, () => net.watch(sessionRef, receiveSession), () => {
+            stopMinigame();
+            closeUnlockModal();
         });
 
-        function startListeners() {
-            onSnapshot(doc(db, "sessions", sessionPin), (docSnap) => {
-                if (finalResults) return;
-                if (docSnap.exists()) {
-                    sessionData = docSnap.data();
-
-                    // Svara på lärarens ping: skriv lastActive så läraren ser oss som online.
-                    // Initial snapshot (lastSeenPing === null) räknas inte - vi svarar bara
-                    // när pingRequest ökar efter att sidan laddats.
-                    const currentPing = sessionData.pingRequest || 0;
-                    if (lastSeenPing !== null && currentPing > lastSeenPing && playerId) {
-                        updateDoc(doc(db, "sessions", sessionPin, "players", playerId),
-                            { lastActive: Date.now() }).catch(() => {});
-                    }
-                    lastSeenPing = currentPing;
-
-                    managePlayersListener();
-
-                    // I 'finished'-läget räknas slutresultat först när collection-
-                    // lyssnaren levererat färska data (attach:as via managePlayersListener
-                    // ovan). Vi låter collection-callbacken anropa computeFinalResults
-                    // där nedan. För alla andra states renderar vi direkt.
-                    if(sessionData.gameState !== 'finished') {
-                        render();
-                    }
-                } else {
-                    if(!finalResults) {
-                        document.getElementById('app').innerHTML = '<h1 class="text-center text-red-400 font-bold text-2xl mt-12">Spelet är stängt av din lärare.</h1>';
-                        localStorage.removeItem(`pa_sparet_player_${sessionPin}`);
-                    }
-                    // Koppla bort lyssnare så vi inte får reads på varje delete i lärarens cleanup-batch
-                    detachCollection();
-                    detachOwnDoc();
-                }
-            });
+        function end(message) {
+            net.stop();
+            document.getElementById('app').textContent = message;
         }
 
-        // Växlar elevens players-lyssning beroende på gameState.
-        // 'lobby' + 'finished' -> hela collectionen (vi visar lagkamrater/resultat)
-        // 'playing' + 'revealing' -> bara vårt eget dokument (ingen fan-out, massivt billigare)
-        function managePlayersListener() {
-            if (!sessionData) return;
-            const state = sessionData.gameState;
-            const needCollection = (state === 'lobby' || state === 'finished');
-            const needOwnOnly = (state === 'playing' || state === 'revealing');
-
-            if (needCollection) {
-                detachOwnDoc();
-                attachCollection();
-            } else if (needOwnOnly) {
-                detachCollection();
-                attachOwnDoc();
+        function receiveSession(snap) {
+            const next = snap.data();
+            if (!next || (gameId && gameId !== next.createdAt) ||
+                (sessionData && sessionData.createdAt !== next.createdAt)) {
+                return end('Spelet är stängt av din lärare.');
             }
-        }
-
-        function attachCollection() {
-            if (unsubCollection) return;
-            unsubCollection = onSnapshot(collection(db, "sessions", sessionPin, "players"), (snap) => {
-                if(finalResults) return;
-
-                const newPlayers = [];
-                snap.forEach(d => newPlayers.push({id: d.id, ...d.data()}));
-                allPlayers = newPlayers;
-
-                if(playerId) {
-                    playerData = allPlayers.find(p => p.id === playerId);
-                    if(playerData && playerData.uid && playerData.uid !== auth.currentUser.uid) {
-                        localStorage.removeItem(`pa_sparet_player_${sessionPin}`);
-                        playerId = null;
-                        playerData = null;
-                    }
-                    if(playerData?.banned) {
-                        localStorage.removeItem(`pa_sparet_player_${sessionPin}`);
-                        document.getElementById('app').innerHTML = '<h1 class="text-center text-red-500 font-black text-3xl mt-20">Utkastad</h1><p class="text-center text-slate-400 mt-2">Din lärare har tagit bort dig från spelet.</p>';
-                        return;
-                    }
-                }
-
-                // När spelet är slut använder vi färsk collection-data för att räkna
-                // ut slutresultat (behövs för lagets totalpoäng).
-                if (sessionData && sessionData.gameState === 'finished' && !finalResults) {
-                    computeFinalResults();
-                    return;
-                }
-
-                const activeId = document.activeElement ? document.activeElement.id : null;
-                if (activeId !== 'answerInput' && activeId !== 'playerName') {
-                    render();
-                }
-            });
-        }
-
-        function detachCollection() {
-            if (unsubCollection) { unsubCollection(); unsubCollection = null; }
-        }
-
-        function attachOwnDoc() {
-            if (unsubOwnDoc || !playerId) return;
-            unsubOwnDoc = onSnapshot(doc(db, "sessions", sessionPin, "players", playerId), (docSnap) => {
-                if (finalResults) return;
-                if (!docSnap.exists()) return;
-
-                playerData = { id: docSnap.id, ...docSnap.data() };
-                // Håll allPlayers-cachen i synk så render() hittar oss
-                const idx = allPlayers.findIndex(p => p.id === playerId);
-                if (idx >= 0) allPlayers[idx] = playerData; else allPlayers.push(playerData);
-
-                if (playerData.uid && playerData.uid !== auth.currentUser.uid) {
-                    localStorage.removeItem(`pa_sparet_player_${sessionPin}`);
-                    playerId = null;
-                    playerData = null;
-                    return;
-                }
-                if (playerData.banned) {
-                    localStorage.removeItem(`pa_sparet_player_${sessionPin}`);
-                    document.getElementById('app').innerHTML = '<h1 class="text-center text-red-500 font-black text-3xl mt-20">Utkastad</h1><p class="text-center text-slate-400 mt-2">Din lärare har tagit bort dig från spelet.</p>';
-                    return;
-                }
-
-                const activeId = document.activeElement ? document.activeElement.id : null;
-                if (activeId !== 'answerInput' && activeId !== 'playerName') {
-                    render();
-                }
-            });
-        }
-
-        function detachOwnDoc() {
-            if (unsubOwnDoc) { unsubOwnDoc(); unsubOwnDoc = null; }
-        }
-
-        let computingFinal = false;
-        async function computeFinalResults() {
-            if (computingFinal || finalResults) return;
-            if (!playerData || !sessionData) return;
-            computingFinal = true;
-            try {
-                // Tvinga server-läsning innan vi räknar slutresultatet. Collection-
-                // lyssnaren attachas för 'lobby', detachas under 'playing'/'revealing',
-                // och re-attachas vid 'finished'. När den re-attachas kan Firestore
-                // fyra första snapshoten från cache (lobby-data utan poäng), vilket
-                // ger fel lagsnitt jämfört med lärarens leaderboard. getDocs hämtar
-                // färska data direkt från servern (med cache som offline-fallback).
-                try {
-                    const fresh = await getDocs(collection(db, "sessions", sessionPin, "players"));
-                    const players = [];
-                    fresh.forEach(d => players.push({id: d.id, ...d.data()}));
-                    allPlayers = players;
-                    if (playerId) {
-                        const me = allPlayers.find(p => p.id === playerId);
-                        if (me) playerData = me;
-                    }
-                } catch (e) {
-                    console.warn("Kunde inte hämta färska slutresultat - använder cache:", e);
-                }
-
-                // Spegla värdens calculateFinalResults-logik exakt: bannade räknas
-                // varken in i totalpoäng eller divisor. Om eleven saknar lag ska
-                // ingen lagsnitt-summering göras (myTeam?.id === undefined hade
-                // matchat alla otilldelade spelare och gett vilseledande snitt).
-                const activePlayers = allPlayers.filter(p => !p.banned);
-                const myTeam = sessionData.teams?.find(t => t.id === playerData.teamId);
-                const teamMates = myTeam ? activePlayers.filter(p => p.teamId === myTeam.id) : [];
-
-                const myTotalPoints = Object.values(playerData.answers || {}).reduce((sum, a) => sum + (a.points || 0), 0);
-                let teamTotal = 0, teamAvg = 0;
-
-                if (teamMates.length > 0) {
-                    teamTotal = teamMates.reduce((sum, p) => sum + Object.values(p.answers || {}).reduce((s, a) => s + (a.points || 0), 0), 0);
-                    teamAvg = Math.round((teamTotal / teamMates.length) * 10) / 10;
-                }
-
-                finalResults = { myTotalPoints, teamTotal, teamAvg, myTeam };
+            sessionData = next;
+            if (next.gameState !== 'playing' || unlockBoard !== next.currentBoardIndex) closeUnlockModal();
+            if (next.gameState === 'finished') {
+                const result = next.scorecard?.personal?.[playerId];
+                if (!result) return end('Spelet är slut. Se resultatet på storskärmen.');
+                const team = next.scorecard.teams[result.teamId];
+                finalResults = {
+                    myTotalPoints: result.points, teamTotal: team?.total ?? 0, teamAvg: team?.score ?? 0,
+                    myTeam: next.teams.find(t => t.id === result.teamId)
+                };
+                net.stop();
                 render();
-
-                // Slutresultat är beräknat - lossa lyssnare så lärarens städnings-deletes
-                // inte debiterar oss fler reads. (Session-lyssnaren behövs inte heller mer.)
-                detachCollection();
-                detachOwnDoc();
-            } finally {
-                computingFinal = false;
+                return;
             }
+            if (playerId && !unsubscribeMe) watchMe();
+            // En sessionsändring ska alltid räcka för att visa nästa fråga,
+            // även om eleven inte skrev något och det egna dokumentet är oförändrat.
+            refresh();
+        }
+
+        function watchMe() {
+            const id = playerId;
+            unsubscribeMe = net.watch(doc(sessionRef, 'players', id), snap => {
+                if (playerId !== id) return;
+                const p = snap.data();
+                if (!p || p.uid !== auth.currentUser?.uid) {
+                    unsubscribeMe();
+                    unsubscribeMe = null;
+                    if (localStorage.getItem(playerKey) === id) localStorage.removeItem(playerKey);
+                    playerId = playerData = null;
+                } else if (p.banned) {
+                    return end('Din lärare har tagit bort dig från spelet.');
+                } else {
+                    playerData = { ...p, id };
+                }
+                refresh();
+            });
+        }
+
+        function refresh() {
+            if (net.stopped || !sessionData || joining || (playerId && !playerData)) return;
+            if (!playerData && !acceptsPlayers(sessionData)) return end('Spelet är slut. Se resultatet på storskärmen.');
+            playerData = assigned(sessionData, playerData);
+            allPlayers = Object.entries(sessionData.roster ?? {}).map(([id, p]) => ({ ...p, id }));
+            const view = playerData ? JSON.stringify([
+                sessionData.gameState, sessionData.currentBoardIndex, sessionData.currentClueIndex,
+                sessionData.teams, sessionData.roster, playerData.teamId, playerData.name,
+                playerData.answers?.[sessionData.currentBoardIndex], sessionData.revealedAnswer
+            ]) : 'join';
+            if (view === lastView) return;
+            lastView = view;
+            render();
         }
 
         window.joinGame = async (e) => {
             e.preventDefault();
             const btn = document.getElementById('joinBtn');
-            const name = document.getElementById('playerName').value.trim();
-            if(!name || btn.disabled) return;
-
-            btn.disabled = true; btn.innerText = "Ansluter...";
+            const name = document.getElementById('playerName')?.value.trim();
+            if (!btn || !name || joining || playerId || !acceptsPlayers(sessionData)) return;
+            if (!net.ready) return showToast('Vänta på anslutningen och försök igen.', '📶');
+            joining = true;
+            btn.disabled = true;
+            btn.innerText = 'Ansluter…';
+            const uid = auth.currentUser.uid;
+            const game = sessionData.createdAt;
             try {
-                // Vänta in anonym inloggning innan vi skriver. På iPhone kan auth
-                // vara osatt vid klick (Safari ITP/privatläge) - utan denna check
-                // kastar auth.currentUser.uid TypeError och eleven får bara
-                // "Kunde inte ansluta" utan förklaring.
-                await authReady;
-                if (!auth.currentUser) {
-                    throw new Error("Ingen autentiserad användare");
-                }
-
-                const docRef = await addDoc(collection(db, "sessions", sessionPin, "players"), {
-                    name: name, teamId: null, banned: false, answers: {}, lastActive: Date.now(),
-                    uid: auth.currentUser.uid
+                // Reservera samma slump-id före skrivningen, även vid omladdning.
+                const saved = localStorage.getItem(playerKey);
+                const ref = saved ? doc(sessionRef, 'players', saved) : doc(collection(sessionRef, 'players'));
+                localStorage.setItem(playerKey, ref.id);
+                await runTransaction(db, async tx => {
+                    const live = (await tx.get(sessionRef)).data();
+                    if (!acceptsPlayers(live) || live.createdAt !== game) throw new Error('Spelet är stängt.');
+                    const previous = (await tx.get(ref)).data();
+                    if (!previous) tx.set(ref, { name, uid, banned: false, answers: {}, teamId: null, lastActive: Date.now() });
+                    else if (previous.uid !== uid) throw new Error('Inloggningen har ändrats.');
                 });
-                playerId = docRef.id;
-                localStorage.setItem(`pa_sparet_player_${sessionPin}`, playerId);
-
-                playerData = { id: playerId, name: name, teamId: null, banned: false, answers: {}, lastActive: Date.now(), uid: auth.currentUser.uid };
-                allPlayers.push(playerData);
-                // Om vi gått med senare än spelstart (t.ex. under 'playing') måste vi
-                // attach:a egen-dokument-lyssnaren här eftersom den inte kunde kopplas
-                // på första session-snapshoten (då saknades playerId).
-                managePlayersListener();
-                render();
-            } catch (err) {
-                console.error("Fel vid anslutning:", err);
-                const code = err?.code || err?.message || 'okänt fel';
-                showToast(`Kunde inte ansluta: ${code}`, "❌");
-                btn.disabled = false; btn.innerText = "Gå med i spelet";
+                if (net.stopped) return;
+                playerId = ref.id;
+                watchMe();
+            } catch (error) {
+                console.error('Fel vid anslutning', error);
+                showToast('Kunde inte gå med. Försök igen.', '❌');
+                btn.disabled = false;
+                btn.innerText = 'Gå med i spelet';
+            } finally {
+                joining = false;
+                refresh();
             }
         };
 
-        // --- UNLOCK LOGIC ---
         window.openUnlockModal = () => {
-            const ans = playerData.answers?.[sessionData.currentBoardIndex];
-            const currentUnlocks = ans?.unlockCount || 0;
-            const nextDivisor = Math.pow(2, currentUnlocks + 1);
-            
-            document.getElementById('unlockDivisorSpan').innerText = nextDivisor;
-            const m = document.getElementById('unlockModal');
-            m.classList.remove('hidden'); m.classList.add('flex');
+            if (sessionData.gameState !== 'playing' || pendingBoard !== null) return;
+            const answer = playerData?.answers?.[sessionData.currentBoardIndex];
+            if (!answer?.locked) return;
+            unlockBoard = sessionData.currentBoardIndex;
+            document.getElementById('unlockDivisorSpan').innerText = 2 ** ((answer.unlockCount || 0) + 1);
+            const modal = document.getElementById('unlockModal');
+            modal.classList.remove('hidden');
+            modal.classList.add('flex');
         };
 
         window.closeUnlockModal = () => {
-            const m = document.getElementById('unlockModal');
-            m.classList.add('hidden'); m.classList.remove('flex');
+            unlockBoard = null;
+            const modal = document.getElementById('unlockModal');
+            modal.classList.add('hidden');
+            modal.classList.remove('flex');
         };
 
-        window.confirmUnlock = async () => {
+        window.confirmUnlock = () => {
+            const index = unlockBoard;
             closeUnlockModal();
-            const existingAnswer = playerData.answers?.[sessionData.currentBoardIndex];
-            if(!existingAnswer || !existingAnswer.locked) return;
-            
-            const newUnlockCount = (existingAnswer.unlockCount || 0) + 1;
-            const divisor = Math.pow(2, newUnlockCount);
-            
-            showToast(`Svaret upplåst! Poängen delas med ${divisor}.`, "🔓");
-            try {
-                await updateDoc(doc(db, "sessions", sessionPin, "players", playerId), {
-                    [`answers.${sessionData.currentBoardIndex}.locked`]: false,
-                    [`answers.${sessionData.currentBoardIndex}.unlockCount`]: newUnlockCount,
-                    [`answers.${sessionData.currentBoardIndex}.correct`]: null 
-                });
-            } catch(err) {
-                showToast("Kunde inte låsa upp", "❌");
-            }
+            if (index === sessionData.currentBoardIndex) return sendAnswer(null);
+        };
+        window.lockAnswer = e => {
+            e.preventDefault();
+            const input = document.getElementById('answerInput');
+            const text = input?.value.trim();
+            if (text && input.dataset.board === String(sessionData.currentBoardIndex)) return sendAnswer(text);
         };
 
-        window.lockAnswer = async (e) => {
-            e.preventDefault();
-            const btn = document.getElementById('lockBtn');
-            const answerText = document.getElementById('answerInput').value.trim();
-            if(!answerText || btn.disabled) return;
-            
-            const existingAnswer = playerData.answers?.[sessionData.currentBoardIndex] || {};
-            const unlockCount = existingAnswer.unlockCount || 0;
+        function setSending() {
+            const button = document.getElementById('lockBtn');
+            if (!button) return;
+            button.disabled = pendingBoard === sessionData.currentBoardIndex;
+            button.innerText = button.disabled ? 'Låser…' : 'Lås in mitt svar!';
+        }
 
-            btn.disabled = true; btn.innerText = "Låser...";
-            // Blur:a inputen så att egen-dokument-lyssnaren inte hoppar över render()
-            // (annars fastnar knappen på "Låser..." tills läraren triggar en session-snapshot)
-            document.getElementById('answerInput')?.blur();
+        async function sendAnswer(text) {
+            const expected = sessionData;
+            const index = expected.currentBoardIndex;
+            const previous = playerData?.answers?.[index];
+            if (pendingBoard === index || expected.gameState !== 'playing' || !playerData ||
+                (text === null) !== !!previous?.locked) return;
+            if (!net.ready) return showToast('Kontrollera anslutningen. Svaret har inte skickats.', '📶');
+            const ref = doc(sessionRef, 'players', playerId);
+            const uid = auth.currentUser.uid;
+            pendingBoard = index;
+            setSending();
             try {
-                await updateDoc(doc(db, "sessions", sessionPin, "players", playerId), {
-                    [`answers.${sessionData.currentBoardIndex}`]: {
-                        text: answerText,
-                        clueIndex: sessionData.currentClueIndex,
-                        locked: true,
-                        correct: null,
-                        points: 0,
-                        status: null,
-                        unlockCount: unlockCount
-                    }
+                await runTransaction(db, async tx => {
+                    const live = (await tx.get(sessionRef)).data();
+                    if (!sameTurn(expected, live)) throw new Error('Ledtråden har ändrats. Kontrollera frågan och försök igen.');
+                    const me = (await tx.get(ref)).data();
+                    tx.update(ref, answerPatch(expected, live, me, uid, previous, text));
                 });
-                render();
-            } catch (err) {
-                console.error("Fel vid låsning:", err);
-                showToast("Kunde inte låsa ditt svar.", "❌"); 
-                btn.disabled = false; btn.innerText = "Lås in mitt svar!"; 
+            } catch (error) {
+                if (!net.stopped && sessionData.currentBoardIndex === index) {
+                    showToast(error.code ? 'Svaret sparades inte. Kontrollera anslutningen.' : error.message, '❌');
+                }
+            } finally {
+                if (pendingBoard === index) pendingBoard = null;
+                setSending();
             }
         };
 
@@ -450,21 +269,17 @@
             stopMinigame();
 
             const appEl = document.getElementById('app');
-            const activeId = document.activeElement ? document.activeElement.id : null;
             const answerInputEl = document.getElementById('answerInput');
-            const savedAnswer = answerInputEl ? answerInputEl.value : '';
-            const nameInputEl = document.getElementById('playerName');
-            const savedName = nameInputEl ? nameInputEl.value : '';
 
             if (finalResults) {
                 const { myTotalPoints, teamTotal, teamAvg, myTeam } = finalResults;
                 const teamBadge = myTeam ? `<div class="px-4 py-2 rounded-full text-sm font-bold mb-8 mx-auto w-max" style="background-color: ${myTeam.color}20; color: ${myTeam.color}; border: 1px solid ${myTeam.color}40">${escapeHTML(myTeam.name)}</div>` : '';
-                
+
                 appEl.innerHTML = `
                     <div class="text-center flex-1 flex flex-col justify-center max-w-2xl mx-auto w-full">
                         ${teamBadge}
                         <h2 class="text-6xl font-black text-transparent bg-clip-text bg-gradient-to-r from-amber-400 to-orange-500 mb-8">Bra kämpat!</h2>
-                        
+
                         <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-8">
                             <div class="bg-slate-800 p-8 rounded-3xl border border-slate-700 shadow-xl">
                                 <p class="text-slate-400 font-bold uppercase tracking-widest text-xs mb-2">Du bidrog med</p>
@@ -476,7 +291,7 @@
                                 <p class="text-slate-500 text-sm">Lagets totala poäng: ${teamTotal}</p>
                             </div>
                         </div>
-                        
+
                         <p class="text-slate-500 mt-4 font-bold text-sm uppercase tracking-widest animate-pulse">Kolla in prispallen på storskärmen!</p>
                     </div>
                 `;
@@ -486,11 +301,7 @@
             if (!sessionData) return;
 
             if (!playerId || !playerData) {
-                // Disabla join-knappen tills anonym auth klar - på iPhone kan auth
-                // ta en stund och ett för tidigt klick skulle kasta fel i joinGame.
-                const authDone = !!auth.currentUser;
-                const btnLabel = authDone ? "Gå med i spelet" : "Väntar på anslutning...";
-                const btnDisabled = authDone ? "" : "disabled";
+                const btnLabel = 'Gå med i spelet';
                 appEl.innerHTML = `
                     <div class="text-center mb-8">
                         <h1 class="text-6xl font-black text-transparent bg-clip-text bg-gradient-to-r from-amber-400 to-orange-500 mb-2 font-serif">På Rätt Spår</h1>
@@ -498,7 +309,7 @@
                     </div>
                     <form onsubmit="joinGame(event)" class="max-w-md mx-auto w-full space-y-4">
                         <input type="text" id="playerName" class="w-full bg-slate-800 border-2 border-slate-700 rounded-xl p-4 text-xl text-center text-white focus:border-amber-500 focus:outline-none transition-colors" placeholder="Ditt namn..." required maxlength="20" autocomplete="off">
-                        <button type="submit" id="joinBtn" ${btnDisabled} class="w-full bg-amber-500 hover:bg-amber-400 text-slate-900 font-black text-lg py-4 rounded-xl shadow-lg transition-transform active:scale-95 disabled:opacity-50">${btnLabel}</button>
+                        <button type="submit" id="joinBtn" class="w-full bg-amber-500 hover:bg-amber-400 text-slate-900 font-black text-lg py-4 rounded-xl shadow-lg transition-transform active:scale-95 disabled:opacity-50">${btnLabel}</button>
                     </form>
                 `;
             } else {
@@ -508,7 +319,7 @@
 
                 if (myTeam) {
                     const teamMates = allPlayers.filter(p => p.teamId === myTeam.id && p.id !== playerId && !p.banned);
-                    
+
                     // TILLAGT: escapeHTML på lagkamrater och dig själv
                     let playerListHtml = teamMates.map(m => `<p class="font-bold text-2xl text-white mb-3">${escapeHTML(m.name)}</p>`).join('');
                     playerListHtml += `<p class="font-black text-2xl text-amber-400 border-t border-slate-700/50 pt-3 mt-3">${escapeHTML(playerData.name)} (Du)</p>`;
@@ -520,7 +331,7 @@
                                 <p class="font-black text-xl mb-1" style="color: ${myTeam.color}">${escapeHTML(myTeam.name)}</p>
                             </div>
                             <div class="text-center md:text-right text-xs text-slate-400 font-medium">
-                                ${teamMates.length > 0 ? `Lagkamrater:<br><span class="text-white">${teamMates.map(m => escapeHTML(m.name)).join(', ')}</span>` : 'Du är ensam i laget.'}
+                                ${teamMates.length > 0 ? `Lagkamrater:<br><span class="text-white">${teamMates.map(m => escapeHTML(m.name)).join(', ')}</span>` : 'Inga andra lagkamrater visas just nu.'}
                             </div>
                         </div>
                     `;
@@ -539,7 +350,7 @@
                 if (sessionData.gameState === 'lobby') {
                     appEl.innerHTML = `
                         <div class="flex-1 flex flex-col lg:flex-row items-center justify-center gap-8 w-full max-w-6xl mx-auto">
-                            
+
                             <div class="w-full lg:w-1/3 flex justify-center">
                                 ${myTeam ? lobbyTeamHtml : `
                                     <div class="text-center">
@@ -548,10 +359,10 @@
                                     </div>
                                 `}
                             </div>
-                            
+
                             <div class="w-full lg:w-2/3 flex flex-col items-center">
                                 <p class="text-xl text-amber-400 font-bold animate-pulse uppercase tracking-widest mb-8">Invänta Spelledaren...</p>
-                                
+
                                 <div class="bg-slate-800 p-6 md:p-8 rounded-3xl border-2 border-slate-700 shadow-2xl select-none w-full max-w-3xl">
                                     <div class="flex justify-between items-center mb-6">
                                         <div>
@@ -560,28 +371,27 @@
                                         </div>
                                         <p class="text-6xl font-black text-emerald-400" id="scoreDisplay">0</p>
                                     </div>
-                                    
+
                                     <canvas id="gameCanvas" width="800" height="300" class="w-full bg-[#0f172a] rounded-2xl mb-6 border-4 border-slate-950" style="touch-action: none;"></canvas>
-                                    
+
                                     <button id="switchBtn" onclick="toggleSwitch()" style="touch-action: manipulation;" class="w-full py-4 border-b-4 border-blue-700 bg-blue-500 hover:bg-blue-400 text-white rounded-2xl font-black text-2xl active:scale-[0.98] transition-colors shadow-lg focus:outline-none">
                                         SPÅR: INRE (BLÅTT) 🔄
                                     </button>
-                                    
+
                                     <p class="text-slate-500 text-sm font-bold text-center mt-6">Ditt highscore: <span id="hsDisplay" class="text-white">0</span></p>
                                 </div>
                             </div>
                         </div>
                     `;
                     startMinigame();
-                } 
+                }
                 else if (sessionData.gameState === 'playing') {
                     const currentBoard = sessionData.boards[sessionData.currentBoardIndex];
                     const activeClueIndex = sessionData.currentClueIndex;
                     const myAnswer = playerData.answers?.[sessionData.currentBoardIndex];
 
-                    // TILLAGT: escapeHTML på ledtrådarna utifall läraren petat in något skumt
                     let cluesHtml = currentBoard.clues.slice(0, activeClueIndex + 1).map((clue, i) => `
-                        <div class="bg-slate-800 p-4 md:p-6 rounded-xl border border-slate-700 mb-3 shadow-md flex flex-col md:flex-row md:items-center gap-2 md:gap-6">
+                        <div data-clue="${i}" class="bg-slate-800 p-4 md:p-6 rounded-xl border border-slate-700 mb-3 shadow-md flex flex-col md:flex-row md:items-center gap-2 md:gap-6">
                             <span class="bg-slate-900 text-amber-500 text-sm font-black px-4 py-2 rounded-lg shrink-0 uppercase tracking-wider w-max">${POINTS[i]} poäng</span>
                             <p class="text-lg md:text-xl font-medium text-slate-100 leading-relaxed">${escapeHTML(clue)}</p>
                         </div>
@@ -591,7 +401,7 @@
                         const unlockCount = myAnswer.unlockCount || 0;
                         const currentPoints = POINTS[myAnswer.clueIndex];
                         const potentialPoints = Math.ceil(currentPoints / Math.pow(2, unlockCount));
-                        
+
                         let penaltyHtml = '';
                         if (unlockCount > 0) {
                             penaltyHtml = `<p class="text-red-400 font-bold text-sm bg-red-400/10 py-1 px-3 rounded-full mx-auto w-max mb-6">⚠️ Straff aktivt: Poängen delas med ${Math.pow(2, unlockCount)}</p>`;
@@ -606,9 +416,9 @@
                                     Du kan få max: <span class="text-amber-400 font-bold text-xl">${potentialPoints}p</span>
                                 </p>
                                 ${penaltyHtml}
-                                
+
                                 <div class="mt-8 w-12 h-12 border-4 border-emerald-500 border-t-transparent rounded-full animate-spin mx-auto"></div>
-                                
+
                                 <div class="mt-12">
                                     <button onclick="openUnlockModal()" class="text-slate-400 underline hover:text-amber-400 text-sm transition font-bold">Ändra mitt svar (Kostar poäng!)</button>
                                 </div>
@@ -621,23 +431,35 @@
                             warningHtml = `<div class="bg-red-500/10 border border-red-500/20 text-red-400 px-4 py-2 rounded-xl mb-3 text-sm font-bold text-center">⚠️ Straff aktivt: Maxpoängen för ditt nästa svar kommer att delas med ${Math.pow(2, existingUnlocks)}.</div>`;
                         }
 
-                        appEl.innerHTML = `${smallTeamHtml}
-                            <div class="flex-1 overflow-y-auto mb-6 pb-4 pr-2">
+                        const sameQuestion = answerInputEl?.dataset.board === String(sessionData.currentBoardIndex);
+                        if (sameQuestion && document.getElementById('clues')) {
+                            // Behåll fältet, markören och mobilens tangentbord när fler ledtrådar kommer.
+                            document.getElementById('clues').innerHTML = cluesHtml;
+                            document.getElementById('teamInfo').innerHTML = smallTeamHtml;
+                            document.getElementById('warning').innerHTML = warningHtml;
+                            showClue(activeClueIndex);
+                            setSending();
+                            return;
+                        }
+                        appEl.innerHTML = `<div id="teamInfo">${smallTeamHtml}</div>
+                            <p class="mb-3 text-center font-bold text-amber-400">Fråga ${sessionData.currentBoardIndex + 1} av ${sessionData.boards.length}</p>
+                            <div id="clues" aria-live="polite" class="flex-1 overflow-y-auto mb-6 pb-4 pr-2">
                                 ${cluesHtml}
                             </div>
-                            ${warningHtml}
+                            <div id="warning">${warningHtml}</div>
                             <form onsubmit="lockAnswer(event)" class="bg-slate-800 p-4 md:p-6 rounded-2xl border border-slate-700 sticky bottom-4 shadow-[0_-10px_30px_rgba(0,0,0,0.3)] flex flex-col md:flex-row gap-3">
-                                <input type="text" id="answerInput" class="flex-1 bg-slate-900 border-2 border-slate-600 rounded-xl px-6 py-4 text-white font-bold text-xl md:text-2xl focus:border-amber-500 focus:outline-none transition-colors placeholder:text-slate-600" placeholder="Skriv ditt svar..." required autocomplete="off">
+                                <input type="text" id="answerInput" data-board="${sessionData.currentBoardIndex}" class="flex-1 bg-slate-900 border-2 border-slate-600 rounded-xl px-6 py-4 text-white font-bold text-xl md:text-2xl focus:border-amber-500 focus:outline-none transition-colors placeholder:text-slate-600" placeholder="Skriv ditt svar..." required autocomplete="off">
                                 <button type="submit" id="lockBtn" class="bg-emerald-500 hover:bg-emerald-400 text-slate-900 font-black px-10 py-4 rounded-xl shadow-lg transition-transform active:scale-95 disabled:opacity-50 text-xl md:text-2xl whitespace-nowrap">Lås in mitt svar!</button>
                             </form>
                         `;
+                        setSending();
+                        showClue(activeClueIndex);
                     }
                 }
                 else if (sessionData.gameState === 'revealing') {
-                    const myAnswer = playerData.answers?.[sessionData.currentBoardIndex];
-                    
+                    const myAnswer = grade(playerData.answers?.[sessionData.currentBoardIndex], sessionData.revealedAnswer);
+
                     let resultHtml = !myAnswer ? `<p class="text-slate-400 font-black text-xl">Du svarade tyvärr inte.</p>`
-                        : myAnswer.correct === null ? `<p class="text-amber-400 font-black text-2xl animate-pulse">Läraren rättar ditt svar...</p>`
                         : myAnswer.status === 'minus' ? `<p class="text-red-400 font-black text-4xl mb-1">STRAFF!</p><p class="text-red-500 font-bold text-lg">-5 poäng till laget</p>`
                         : myAnswer.correct === true ? `<p class="text-emerald-400 font-black text-5xl mb-1">RÄTT!</p><p class="text-emerald-500 font-bold text-xl">+${myAnswer.points} poäng till laget</p>`
                         : `<p class="text-red-400 font-black text-5xl mb-1">FEL!</p><p class="text-red-500 font-bold text-xl">0 poäng</p>`;
@@ -646,7 +468,7 @@
                         <div class="text-center flex-1 flex flex-col justify-center max-w-2xl mx-auto w-full">
                             <p class="text-slate-400 font-bold uppercase tracking-widest text-sm mb-2">Rätt svar var</p>
                             <h2 class="text-5xl md:text-6xl font-black text-white mb-10 drop-shadow-md break-words">${escapeHTML(sessionData.revealedAnswer)}</h2>
-                            
+
                             <div class="bg-slate-800 p-10 rounded-3xl border-2 border-slate-700 shadow-xl relative overflow-hidden w-full">
                                 ${myAnswer ? `<p class="text-slate-400 font-bold text-base mb-6">Du skrev: <span class="text-white">"${escapeHTML(myAnswer.text)}"</span></p>` : ''}
                                 ${resultHtml}
@@ -656,24 +478,16 @@
                 }
             }
 
-            // Återställ svarsrutan
-            const newAnswerInput = document.getElementById('answerInput');
-            if (newAnswerInput && savedAnswer) {
-                newAnswerInput.value = savedAnswer; // Sätt ALLTID tillbaka texten
-            }
-            if (activeId === 'answerInput' && newAnswerInput) {
-                newAnswerInput.focus(); // Sätt bara fokus om den var markerad
-                newAnswerInput.setSelectionRange(newAnswerInput.value.length, newAnswerInput.value.length);
-            }
-
-            // Återställ namnrutan
-            const newNameInput = document.getElementById('playerName');
-            if (newNameInput && savedName) {
-                newNameInput.value = savedName; // Sätt ALLTID tillbaka namnet
-            }
-            if (activeId === 'playerName' && newNameInput) {
-                newNameInput.focus(); // Sätt bara fokus om den var markerad
-                newNameInput.setSelectionRange(newNameInput.value.length, newNameInput.value.length);
+            if (!document.getElementById('answerInput')) window.scrollTo(0, 0);
+        }
+        function showClue(index) {
+            const clue = document.querySelector('[data-clue="' + index + '"]');
+            if (!clue) return;
+            // Låt inte föregående frågas skrollposition eller den fasta svarsrutan dölja texten.
+            if (index === 0) window.scrollTo(0, 0);
+            const form = document.getElementById('answerInput')?.form;
+            if (index || clue.getBoundingClientRect().bottom > form?.getBoundingClientRect().top) {
+                clue.scrollIntoView({ block: 'center' });
             }
         }
     </script>

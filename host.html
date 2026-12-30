@@ -124,6 +124,7 @@
     <script src="https://cdn.jsdelivr.net/gh/davidshimjs/qrcodejs/qrcode.min.js"></script>
 </head>
 <body class="bg-white text-slate-900 min-h-screen font-sans selection:bg-amber-200 relative">
+    <div id="network" role="status" hidden class="sticky top-0 z-[110] bg-amber-200 text-slate-950 text-center px-3 py-2 font-bold"></div>
     <div id="app" class="max-w-7xl mx-auto p-4 md:p-8 pb-24">
         <div class="flex items-center justify-center h-64">
             <p class="text-slate-500 font-bold animate-pulse text-xl">Laddar session...</p>
@@ -145,8 +146,10 @@
 
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/12.10.0/firebase-app.js";
-        import { getFirestore, doc, collection, onSnapshot, updateDoc, writeBatch } from "https://www.gstatic.com/firebasejs/12.10.0/firebase-firestore.js";
-        import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/12.10.0/firebase-auth.js";
+        import { getFirestore, doc, collection, runTransaction, getDocsFromServer } from "https://www.gstatic.com/firebasejs/12.10.0/firebase-firestore.js";
+        import { getAuth } from "https://www.gstatic.com/firebasejs/12.10.0/firebase-auth.js";
+        import { connection } from './connection.js';
+        import { POINTS, LATE, sameTurn, assigned, rosterOf, grade, scorecard } from './game.js';
 
         // --- XSS TVÄTTMASKIN ---
         function escapeHTML(str) {
@@ -171,7 +174,7 @@
         const sessionPin = urlParams.get('session');
         const isAdmin = localStorage.getItem(`pa_sparet_admin_${sessionPin}`);
 
-        if (!sessionPin || !isAdmin) {
+        if (!/^\d{4}$/.test(sessionPin) || !isAdmin) {
             alert("Ogiltig session."); window.location.href = 'index.html';
         }
 
@@ -179,11 +182,11 @@
         let playersData = [];
         let secretAnswers = [];
         let finalResults = null;
-        const POINTS = [10, 8, 6, 4, 2];
-        let hasCleanedUp = false;
 
         const basePath = window.location.pathname.substring(0, window.location.pathname.lastIndexOf('/'));
-        const playUrl = `${window.location.origin}${basePath}/play.html?session=${sessionPin}`;
+        const gameId = urlParams.get('game') || (isAdmin !== 'true' ? isAdmin : null);
+        const playUrl = `${window.location.origin}${basePath}/play.html?session=${sessionPin}` +
+            (gameId ? '&game=' + encodeURIComponent(gameId) : '');
 
         // --- QR-kod Widget ---
         let qrInstance = null;
@@ -287,149 +290,140 @@
 
         initQrWidget();
 
-        // Wait for auth before starting listeners
-        onAuthStateChanged(auth, (user) => {
-            if (user) {
-                startListeners(); // Du är redan inloggad (t.ex. via Google), starta direkt!
-            } else {
-                signInAnonymously(auth); // Logga bara in anonymt OM det saknas en användare
-            }
+        const sessionRef = isAdmin && /^\d{4}$/.test(sessionPin) && doc(db, 'sessions', sessionPin);
+        const playersRef = sessionRef && collection(sessionRef, 'players');
+        const answersRef = sessionRef && doc(sessionRef, 'private', 'answers');
+        const playerRef = id => doc(playersRef, id);
+        let rawPlayers = null;
+        let actionPending = false;
+        let cleanupTimer, cleaning;
+        const net = sessionRef && connection(auth, user => {
+            net.watch(sessionRef, snap => {
+                const state = snap.data();
+                if (!state || state.creatorUid !== user.uid ||
+                    (gameId && gameId !== state.createdAt) ||
+                    (isAdmin !== 'true' && isAdmin !== state.createdAt) ||
+                    (sessionData && sessionData.createdAt !== state.createdAt)) {
+                    net.stop();
+                    document.getElementById('app').textContent = 'Spelet är stängt eller tillhör en annan inloggning.';
+                    return;
+                }
+                const first = !sessionData;
+                sessionData = state;
+                if (first) {
+                    net.watch(playersRef, players => {
+                        rawPlayers = readPlayers(players);
+                        refresh();
+                    });
+                    if (state.gameState !== 'finished') {
+                        // Facit ändras aldrig under spelet. Avsluta efter första serverbeskedet.
+                        const done = net.watch(answersRef, answers => {
+                            done();
+                            secretAnswers = answers.data()?.answers;
+                            if (!Array.isArray(secretAnswers) || secretAnswers.length !== sessionData.boards.length) {
+                                return net.fail(new Error('Facit saknas.'));
+                            }
+                            refresh();
+                        });
+                    }
+                }
+                refresh();
+            });
         });
 
-        // 1. Skapa variabler för att hålla koll på lyssnarna (lägg dessa precis ovanför funktionen)
-        let unsubAnswers, unsubSession, unsubPlayers;
-
-        function startListeners() {
-            setInterval(() => {
-                if(sessionData && sessionData.gameState !== 'finished') render();
-            }, 5000);
-
-            // 2. Spara lyssnaren i variabeln
-            unsubAnswers = onSnapshot(doc(db, "sessions", sessionPin, "private", "answers"), (docSnap) => {
-                if(finalResults) return;
-                if (docSnap.exists()) secretAnswers = docSnap.data().answers;
-            });
-
-            // 3. Spara lyssnaren i variabeln
-            unsubSession = onSnapshot(doc(db, "sessions", sessionPin), (docSnap) => {
-                if(finalResults) return;
-
-                if (docSnap.exists()) {
-                    sessionData = docSnap.data();
-
-                    // FRYS SPELET & STÄDA DATABASEN
-                    if (sessionData.gameState === 'finished') {
-                        finalResults = calculateFinalResults();
-                        render(); // Rendera sista skärmen från fryst data
-
-                        // 🛑 NY KOD: Stäng av alla lyssnare INNAN datan raderas!
-                        if(unsubAnswers) unsubAnswers();
-                        if(unsubSession) unsubSession();
-                        if(unsubPlayers) unsubPlayers();
-
-                        // Vänta 5 sek, sen Ghost-städar vi databasen! (GDPR)
-                        setTimeout(async () => {
-                            try {
-                                const batch = writeBatch(db);
-                                playersData.forEach(p => batch.delete(doc(db, "sessions", sessionPin, "players", p.id)));
-                                batch.delete(doc(db, "sessions", sessionPin, "private", "answers"));
-                                batch.delete(doc(db, "sessions", sessionPin));
-                                await batch.commit();
-                                console.log("Databasen städades tyst i bakgrunden.");
-                            } catch(e) {}
-                        }, 5000);
-                        return;
-                    }
-                    handleLateJoiners();
-                    render();
-                }
-            });
-
-            // 4. Spara lyssnaren i variabeln
-            unsubPlayers = onSnapshot(collection(db, "sessions", sessionPin, "players"), (querySnapshot) => {
-                if(finalResults) return; 
-                
-                playersData = [];
-                querySnapshot.forEach((docSnap) => {
-                    const p = { id: docSnap.id, ...docSnap.data() };
-                    playersData.push(p);
-
-                    // Auto-rätta exakta svar (Nu säkrad mot undefined)
-                    if (sessionData && sessionData.gameState === 'playing' && secretAnswers.length > 0) {
-                        const ans = p.answers?.[sessionData.currentBoardIndex];
-                        const rawSecret = secretAnswers[sessionData.currentBoardIndex] || "";
-                        const correctAns = String(rawSecret).trim().toLowerCase();
-                        
-                        if (ans && ans.locked && ans.correct === null) {
-                            const playerAns = String(ans.text || "").trim().toLowerCase();
-                            if (playerAns === correctAns && correctAns !== "") {
-                                markAnswer(p.id, true);
-                            } else {
-                                markAnswer(p.id, false);
-                            }
-                        }
-                    }
-                });
-
-                // Fånga upp spelare som anslutit efter att spelet startat och
-                // placera dem i ett automatiskt "Sent anslutna"-lag.
-                handleLateJoiners();
-
-                render();
-            });
+        function readPlayers(snap) {
+            return snap.docs.map(d => ({ ...d.data(), id: d.id }));
         }
 
-        // --- SENT ANSLUTNA ---
-        const LATE_TEAM_ID = 'team_late';
-        let assigningLate = false;
-        async function handleLateJoiners() {
-            if (assigningLate) return;
-            if (!sessionData || sessionData.gameState === 'lobby' || sessionData.gameState === 'finished') return;
+        function refresh() {
+            if (net.stopped || !sessionData || !rawPlayers) return;
+            playersData = rawPlayers.map(p => assigned(sessionData, p));
+            if (sessionData.gameState === 'finished') {
+                const card = sessionData.scorecard;
+                if (!card) return net.fail(new Error('Slutresultatet saknas.'));
+                finalResults = sessionData.teams.filter(t => card.teams[t.id]).map(t => ({
+                    ...t, ...card.teams[t.id],
+                    players: playersData.filter(p => card.personal[p.id]?.teamId === t.id)
+                        .map(p => escapeHTML(p.name)).join(', ')
+                })).sort((a, b) => b.score - a.score);
+                net.stop();
+                render();
+                cleanupTimer = setTimeout(cleanup, 5000);
+                return;
+            }
+            if (secretAnswers.length === sessionData.boards.length) render();
+        }
 
-            const lateJoiners = playersData.filter(p => !p.banned && !p.teamId);
-            if (lateJoiners.length === 0) return;
+        // Städa först efter bekräftat slutresultat. En gammal flik får aldrig
+        // radera en ny session som råkar få samma fyrsiffriga kod.
+        function cleanup() {
+            if (cleaning) return cleaning;
+            clearTimeout(cleanupTimer);
+            cleaning = runTransaction(db, async tx => {
+                const current = (await tx.get(sessionRef)).data();
+                if (!current || current.createdAt !== sessionData.createdAt || current.gameState !== 'finished') return;
+                const ids = new Set([...rawPlayers.map(p => p.id), ...(current.cleanupIds || [])]);
+                for (const id of ids) tx.delete(playerRef(id));
+                tx.delete(answersRef);
+                tx.delete(sessionRef);
+            }).then(() => {
+                const key = `pa_sparet_admin_${sessionPin}`;
+                if (localStorage.getItem(key) === isAdmin) localStorage.removeItem(key);
+                return true;
+            }).catch(error => {
+                console.error('Kunde inte städa spelet', error);
+                cleaning = null;
+                const message = document.getElementById('cleanupMessage');
+                if (message) message.textContent = 'Spelet kunde inte raderas. Kontrollera anslutningen och försök igen med knappen nedan.';
+                return false;
+            });
+            return cleaning;
+        }
 
-            assigningLate = true;
+        // En åtgärd i taget. Kontrollera även på servern för dubbla flikar,
+        // gamla klick och nätavbrott. Inga lokala förhandsvisningar av facit.
+        async function action(phase, change, finish = false) {
+            if (actionPending || !sessionData || sessionData.gameState !== phase || net.stopped) return;
+            if (!net.ready) return alert('Vänta på anslutningen och försök igen.');
+            const expected = sessionData;
+            const app = document.getElementById('app');
+            actionPending = true;
+            app.inert = true;
+            net.busy('Sparar…');
             try {
-                const batch = writeBatch(db);
-                const hasLateTeam = (sessionData.teams || []).some(t => t.id === LATE_TEAM_ID);
-                if (!hasLateTeam) {
-                    const newTeams = [
-                        ...(sessionData.teams || []),
-                        { id: LATE_TEAM_ID, name: 'Sent anslutna', color: '#64748b' }
-                    ];
-                    batch.update(doc(db, "sessions", sessionPin), { teams: newTeams });
-                }
-                lateJoiners.forEach(p => {
-                    batch.update(doc(db, "sessions", sessionPin, "players", p.id), { teamId: LATE_TEAM_ID });
-                });
-                await batch.commit();
-            } catch (e) {
-                console.warn("Kunde inte tilldela sent anslutna till laget:", e);
+                // Inga fler anslutningar eller elevsvar godtas efter sista facit.
+                // En gemensam slutavläsning tar med även sena svar och rättningar.
+                const save = async () => {
+                    if (net.stopped) return;
+                    const rows = finish ? readPlayers(await getDocsFromServer(playersRef)) : playersData;
+                    await runTransaction(db, async tx => {
+                        const live = (await tx.get(sessionRef)).data();
+                        if (!sameTurn(expected, live) || live.revision !== expected.revision) {
+                            throw new Error('Spelet har redan ändrats. Kontrollera läget och försök igen.');
+                        }
+                        const patch = change(tx, live, rows);
+                        if (patch) tx.update(sessionRef, { ...patch, revision: (live.revision || 0) + 1 });
+                    });
+                };
+                // Förhindra att en annan lärarflik hinner rätta mellan slutavläsning och sparande.
+                if (phase === 'revealing' && navigator.locks) {
+                    await navigator.locks.request('on-track-' + sessionPin, save);
+                } else await save();
+            } catch (error) {
+                console.error('Speländring misslyckades', error);
+                if (!net.stopped) alert(error.code ? 'Ändringen sparades inte. Kontrollera anslutningen och försök igen.' : error.message);
             } finally {
-                assigningLate = false;
+                actionPending = false;
+                app.inert = false;
+                net.busy('');
             }
         }
 
-        function calculateFinalResults() {
-            const activePlayers = playersData.filter(p => !p.banned);
-            return sessionData.teams.filter(team => activePlayers.some(p => p.teamId === team.id)).map(team => {
-                const tPlayers = activePlayers.filter(p => p.teamId === team.id);
-                if(tPlayers.length === 0) return { ...team, score: 0, total: 0, players: [] };
-                
-                const totalPoints = tPlayers.reduce((sum, p) => sum + Object.values(p.answers || {}).reduce((s, a) => s + (a.points || 0), 0), 0);
-                return { 
-                    ...team, 
-                    score: Math.round((totalPoints / tPlayers.length) * 10) / 10,
-                    total: totalPoints,
-                    players: tPlayers.map(p => escapeHTML(p.name)).join(', ') // TILLAGT: Tvättar namn för slutskärm
-                };
-            }).sort((a,b) => b.score - a.score);
-        }
 
         // --- ACTIONS ---
-        window.copyPlayUrl = () => {
-            navigator.clipboard.writeText(playUrl);
+        window.copyPlayUrl = async () => {
+            try { await navigator.clipboard.writeText(playUrl); }
+            catch { prompt('Kopiera elevlänken:', playUrl); return; }
             const btn = document.getElementById('copyBtn');
             if(btn) {
                 btn.innerText = "Kopierad!"; btn.classList.add("bg-emerald-100", "text-emerald-700", "border-emerald-300");
@@ -528,10 +522,11 @@
         })();
 
         window.randomizeTeams = async () => {
-            const teamSize = parseInt(document.getElementById('teamSize').value) || 3;
+            const teamSize = Math.max(1, parseInt(document.getElementById('teamSize').value) || 3);
             const activePlayers = playersData.filter(p => !p.banned);
+            if (!activePlayers.length) return;
             const shuffled = activePlayers.sort(() => 0.5 - Math.random());
-            
+
             const numTeams = Math.ceil(shuffled.length / teamSize);
             const colors = ['#f59e0b', '#10b981', '#3b82f6', '#ec4899', '#8b5cf6', '#14b8a6', '#f43f5e', '#84cc16', '#0ea5e9', '#d946ef', '#eab308', '#06b6d4'];
             const adjs = ["Lustiga", "Galna", "Smarta", "Snabba", "Modiga", "Trötta", "Listiga", "Starka", "Kvicka", "Sköna", "Vilda", "Fina"].sort(() => 0.5 - Math.random());
@@ -541,94 +536,96 @@
                 id: `team_${i}`, name: `${adjs[i % adjs.length]} ${nouns[i % nouns.length]}`, color: colors[i % colors.length]
             }));
 
-            const batch = writeBatch(db);
-            shuffled.forEach((p, index) => {
-                const teamId = teams[index % numTeams].id;
-                batch.update(doc(db, "sessions", sessionPin, "players", p.id), { teamId });
-            });
-            batch.update(doc(db, "sessions", sessionPin), { teams });
-            await batch.commit();
+            const roster = rosterOf(shuffled.map((p, index) => ({ ...p, teamId: teams[index % numTeams].id })));
+            return action('lobby', () => ({ teams, roster }));
         };
 
-        window.changeTeam = async (playerId, newTeamId) => updateDoc(doc(db, "sessions", sessionPin, "players", playerId), { teamId: newTeamId });
+        window.changeTeam = (id, teamId) => {
+            if (!playersData.some(p => p.id === id && !p.banned && p.teamId !== teamId)) return;
+            const roster = rosterOf(playersData.map(p => p.id === id ? { ...p, teamId } : p));
+            return action('lobby', () => ({ roster }));
+        };
 
-        // Ping-mekaniken är helt automatisk och pedagogiskt osynlig för läraren:
-        // pingRequest-fältet sätts i de state-transitions där online-status faktiskt
-        // spelar roll (startGame, revealAnswer). Elever svarar med lastActive-write.
-        // Ingen manuell knapp - det skulle bara inbjuda till onödigt klickande /
-        // autoklickare och bränna reads utan pedagogiskt värde.
+        // Sent anslutna hör automatiskt till reservlaget. Namnlistan följer
+        // med nästa ordinarie spelsteg, utan extra skrivningar vid anslutning.
+        function playingTeams(teams) {
+            return teams.some(t => t.id === LATE.id) ? teams : [...teams, LATE];
+        }
 
         window.startGame = () => {
-            // Filtrera bort tomma lag
-            const activeTeams = sessionData.teams.filter(t => playersData.some(p => p.teamId === t.id && !p.banned));
-
-            updateDoc(doc(db, "sessions", sessionPin), {
-                gameState: 'playing',
-                currentBoardIndex: 0,
-                currentClueIndex: 0,
-                teams: activeTeams,
-                // Inkludera ping vid spelstart så vi vet vilka som är med från början
-                pingRequest: Date.now()
-            });
+            const active = sessionData.teams.filter(t => playersData.some(p => !p.banned && p.teamId === t.id));
+            if (!active.length) return alert('Dela in eleverna i lag först.');
+            const teams = playingTeams(active);
+            const roster = rosterOf(playersData.map(p => ({ ...p, teamId: p.teamId || LATE.id })));
+            return action('lobby', () => ({
+                gameState: 'playing', currentBoardIndex: 0, currentClueIndex: 0, teams, roster
+            }));
         };
 
-        window.nextClue = () => updateDoc(doc(db, "sessions", sessionPin), { currentClueIndex: Math.min(4, sessionData.currentClueIndex + 1) });
-        // Pinga först så vi ser vem som faktiskt är kvar innan vi räknar rätt/fel
-        window.revealAnswer = () => updateDoc(doc(db, "sessions", sessionPin), {
-            gameState: 'revealing',
-            revealedAnswer: secretAnswers[sessionData.currentBoardIndex],
-            pingRequest: Date.now()
-        });
-        
-        window.markAnswer = async (playerId, status) => {
-            const p = playersData.find(p => p.id === playerId);
-            const ans = p.answers[sessionData.currentBoardIndex];
-            let points = 0;
-            
-            if (status === true) {
-                const basePoints = POINTS[ans.clueIndex];
-                const unlockCount = ans.unlockCount || 0;
-                points = Math.ceil(basePoints / Math.pow(2, unlockCount));
-            }
-            else if (status === 'minus') {
-                points = -5; // Straffpoäng!
-            }
+        window.nextClue = () => {
+            if (sessionData.currentClueIndex >= POINTS.length - 1) return;
+            return action('playing', (_, s, players) => ({
+                currentClueIndex: s.currentClueIndex + 1, roster: rosterOf(players)
+            }));
+        };
 
-            await updateDoc(doc(db, "sessions", sessionPin, "players", playerId), {
-                [`answers.${sessionData.currentBoardIndex}.correct`]: status === true,
-                [`answers.${sessionData.currentBoardIndex}.points`]: points,
-                [`answers.${sessionData.currentBoardIndex}.status`]: status 
+        window.revealAnswer = () => action('playing', (_, s, players) => ({
+            gameState: 'revealing', revealedAnswer: secretAnswers[s.currentBoardIndex],
+            roster: rosterOf(players), teams: playingTeams(s.teams)
+        }));
+
+        window.markAnswer = (id, status) => {
+            const index = sessionData.currentBoardIndex;
+            const p = playersData.find(p => p.id === id);
+            const answer = p?.answers?.[index];
+            const graded = grade(answer, secretAnswers[index], status);
+            if (!graded || p.banned || grade(answer, secretAnswers[index]).status === status) return;
+            return action('revealing', tx => {
+                tx.update(playerRef(id), {
+                    [`answers.${index}.correct`]: graded.correct,
+                    [`answers.${index}.points`]: graded.points,
+                    [`answers.${index}.status`]: graded.status
+                });
             });
         };
 
         window.nextQuestion = () => {
-            if(sessionData.currentBoardIndex >= sessionData.boards.length - 1) {
-                updateDoc(doc(db, "sessions", sessionPin), { gameState: 'finished' });
-            } else {
-                updateDoc(doc(db, "sessions", sessionPin), { gameState: 'playing', currentBoardIndex: sessionData.currentBoardIndex + 1, currentClueIndex: 0, revealedAnswer: null });
-            }
+            const last = sessionData.currentBoardIndex >= sessionData.boards.length - 1;
+            return action('revealing', (_, s, players) => last ? {
+                gameState: 'finished', scorecard: scorecard(s, players, secretAnswers),
+                cleanupIds: players.map(p => p.id)
+            } : {
+                gameState: 'playing', currentBoardIndex: s.currentBoardIndex + 1,
+                currentClueIndex: 0, revealedAnswer: null, roster: rosterOf(players)
+            }, last);
         };
 
-        window.banPlayer = async (playerId) => { if(confirm("Kick/Banna denna spelare?")) await updateDoc(doc(db, "sessions", sessionPin, "players", playerId), { banned: true }); };
-
-        window.editPlayerName = async (playerId, currentName) => {
-            const newName = prompt("Ändra namn på eleven:", currentName);
-            if (newName && newName.trim().length > 0 && newName.trim().length <= 20) {
-                try {
-                    await updateDoc(doc(db, "sessions", sessionPin, "players", playerId), { 
-                        name: newName.trim() 
-                    });
-                } catch (error) {
-                    alert("Kunde inte uppdatera namnet. Kontrollera din anslutning.");
+        function changePlayer(id, patch) {
+            return action('lobby', (tx, _, players) => {
+                tx.update(playerRef(id), patch);
+                if (players.some(p => p.id === id && p.teamId)) {
+                    return { roster: rosterOf(players.map(p => p.id === id ? { ...p, ...patch } : p)) };
                 }
-            } else if (newName !== null) {
-                alert("Ogiltigt namn. Det måste vara mellan 1-20 tecken.");
-            }
+            });
+        }
+
+        window.banPlayer = id => {
+            if (confirm('Kick/Banna denna spelare?')) return changePlayer(id, { banned: true });
+        };
+
+        window.editPlayerName = id => {
+            const current = playersData.find(p => p.id === id)?.name;
+            if (!current) return;
+            const name = prompt('Ändra namn på eleven:', current)?.trim();
+            if (name === undefined || name === current) return;
+            if (!name || name.length > 20) return alert('Namnet måste ha 1 till 20 tecken.');
+            return changePlayer(id, { name });
         };
 
         window.endAndCleanup = async () => {
-            window.location.href = "index.html"; 
+            if (await cleanup()) window.location.href = 'index.html';
         };
+
 
         // --- RENDER ---
         function render() {
@@ -655,10 +652,11 @@
                         `).join('')}
                     </div>
                     <div class="text-center mt-12">
-                        <button onclick="window.location.href='index.html'" class="px-8 py-3 bg-slate-100 text-slate-600 border border-slate-300 hover:bg-slate-200 font-bold rounded-lg transition">Tillbaka till startsidan</button>
+                        <p id="cleanupMessage" role="alert" class="mb-3 text-red-600"></p>
+                        <button onclick="endAndCleanup()" class="px-8 py-3 bg-slate-100 text-slate-600 border border-slate-300 hover:bg-slate-200 font-bold rounded-lg transition">Tillbaka till startsidan</button>
                     </div>
                 `;
-                return; 
+                return;
             }
 
             if (!sessionData) return;
@@ -672,19 +670,6 @@
             // -----------------------------------------------------------
 
             const activePlayers = playersData.filter(p => !p.banned);
-            const now = Date.now();
-            // Ny online-logik (ersätter gammal lastActive < 45s):
-            // Elever skriver bara lastActive vid join, svarsläsning, unlock, eller när
-            // läraren skickat en ping. Om ingen ping gjorts antar vi att alla är online.
-            // Om en ping nyligen gjorts räknas de som online om deras lastActive
-            // är efter pingRequest. Ger 3s tolerans för att svaret ska hinna fram.
-            const pingTs = sessionData.pingRequest || 0;
-            const pingAge = pingTs ? (now - pingTs) : Infinity;
-            const isPlayerOnline = (p) => {
-                if (!pingTs) return true;          // aldrig pingat -> anta online
-                if (pingAge < 3000) return true;   // för färskt -> ge tid att svara
-                return (p.lastActive || 0) >= pingTs;
-            };
             let html = '';
 
             // Lobbyns unika header eller en slimmad i spelläge
@@ -728,17 +713,14 @@
                                     <h2 class="font-black text-lg">Väntrum (${unassigned.length})</h2>
                                 </div>
                                 <p class="text-xs text-slate-400 mb-3">Dra och släpp elever för att byta lag.</p>
-                                
+
                                 <div class="space-y-1.5 flex-1 overflow-y-auto pr-1">
                                     ${unassigned.map(p => {
-                                        const isOnline = isPlayerOnline(p);
-                                        // TILLAGT: Säkra upp strängen för att fungera inuti ett Javascript-anrop (onclick)
-                                        const safeJsName = p.name.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/"/g, '\\"');
                                         return `
-                                        <div draggable="true" ondragstart="drag(event, '${p.id}')" class="flex justify-between items-center bg-slate-50 hover:bg-slate-100 p-2 rounded-md border border-slate-200 text-sm cursor-grab active:cursor-grabbing ${isOnline ? '' : 'opacity-50'}">
-                                            <span class="font-bold truncate pointer-events-none ${isOnline ? '' : 'line-through text-slate-400'}" title="${isOnline ? '' : 'Offline'}">${escapeHTML(p.name)}</span>
+                                        <div draggable="true" ondragstart="drag(event, '${p.id}')" class="flex justify-between items-center bg-slate-50 hover:bg-slate-100 p-2 rounded-md border border-slate-200 text-sm cursor-grab active:cursor-grabbing ">
+                                            <span class="font-bold truncate pointer-events-none ">${escapeHTML(p.name)}</span>
                                             <div class="flex items-center gap-1 shrink-0">
-                                                <button onclick="editPlayerName('${p.id}', '${safeJsName}')" title="Ändra namn" class="text-slate-400 hover:text-blue-500 hover:bg-blue-50 px-1.5 rounded transition">✏️</button>
+                                                <button onclick="editPlayerName('${p.id}')" title="Ändra namn" class="text-slate-400 hover:text-blue-500 hover:bg-blue-50 px-1.5 rounded transition">✏️</button>
                                                 <button onclick="banPlayer('${p.id}')" title="Kicka spelare" class="text-red-500 hover:text-red-700 hover:bg-red-50 px-1.5 rounded font-bold">&times;</button>
                                             </div>
                                         </div>
@@ -753,26 +735,23 @@
                                 <h2 class="text-xl font-black">Lagöversikt</h2>
                                 ${sessionData.teams?.length > 0 ? `<button onclick="startGame()" class="bg-amber-400 hover:bg-amber-500 text-slate-900 font-black py-2 px-6 rounded-lg transition shadow-sm">Starta Spelet</button>` : ''}
                             </div>
-                            
+
                             ${sessionData.teams?.length > 0 ? `
                                 <div class="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-4 overflow-y-auto p-1">
                                     ${sessionData.teams.map(team => {
                                         const teamPlayers = activePlayers.filter(p => p.teamId === team.id);
                                         return `
-                                            <div ondrop="drop(event, '${team.id}')" ondragover="allowDrop(event)" ondragleave="leaveDrop(event)" 
-                                                 class="border-t-4 bg-white rounded-md shadow-sm border-x border-b border-slate-200 p-3 min-h-[100px] flex flex-col" 
+                                            <div ondrop="drop(event, '${team.id}')" ondragover="allowDrop(event)" ondragleave="leaveDrop(event)"
+                                                 class="border-t-4 bg-white rounded-md shadow-sm border-x border-b border-slate-200 p-3 min-h-[100px] flex flex-col"
                                                  style="border-top-color: ${team.color}">
                                                 <h3 class="font-black text-sm mb-3 text-slate-800 truncate" title="${team.name}">${team.name}</h3>
                                                 <div class="space-y-1.5 flex-1">
                                                     ${teamPlayers.map(p => {
-                                                        const isOnline = isPlayerOnline(p);
-                                                        // TILLAGT: Säkra upp strängen för onclick
-                                                        const safeJsName = p.name.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/"/g, '\\"');
                                                         return `
-                                                        <div draggable="true" ondragstart="drag(event, '${p.id}')" class="flex justify-between items-center text-xs font-semibold ${isOnline ? 'text-slate-700 bg-slate-50' : 'text-slate-400 bg-slate-100 line-through'} border border-slate-100 rounded px-2 py-1 cursor-grab active:cursor-grabbing" title="${isOnline ? '' : 'Offline'}">
+                                                        <div draggable="true" ondragstart="drag(event, '${p.id}')" class="flex justify-between items-center text-xs font-semibold text-slate-700 bg-slate-50 border border-slate-100 rounded px-2 py-1 cursor-grab active:cursor-grabbing">
                                                             <span class="truncate pointer-events-none">${escapeHTML(p.name)}</span>
                                                             <div class="flex items-center gap-1 shrink-0">
-                                                                <button onclick="editPlayerName('${p.id}', '${safeJsName}')" title="Ändra namn" class="text-slate-400 hover:text-blue-500 hover:bg-blue-50 px-1 rounded transition">✏️</button>
+                                                                <button onclick="editPlayerName('${p.id}')" title="Ändra namn" class="text-slate-400 hover:text-blue-500 hover:bg-blue-50 px-1 rounded transition">✏️</button>
                                                             </div>
                                                         </div>
                                                     `;
@@ -786,15 +765,15 @@
                         </div>
                     </div>
                 `;
-            } 
+            }
             else if (sessionData.gameState === 'playing') {
                 const currentBoard = sessionData.boards[sessionData.currentBoardIndex];
                 html += `
                     <div class="text-center mb-10">
                         <p class="text-slate-500 font-bold uppercase text-xs mb-2 tracking-widest">Fråga ${sessionData.currentBoardIndex + 1} av ${sessionData.boards.length}</p>
                         <div class="bg-white border-2 border-slate-900 rounded-xl p-6 mb-4 shadow-[4px_4px_0px_0px_rgba(15,23,42,1)]">
-                            <p class="text-amber-500 text-sm font-black mb-2 uppercase">Ledtråd ${sessionData.currentClueIndex + 1} &mdash; ${POINTS[sessionData.currentClueIndex]} poäng</p>
-                            <h2 class="text-3xl font-black text-slate-800 leading-tight">${currentBoard.clues[sessionData.currentClueIndex]}</h2>
+                            <p class="text-amber-500 text-sm font-black mb-2 uppercase">Ledtråd ${sessionData.currentClueIndex + 1} · ${POINTS[sessionData.currentClueIndex]} poäng</p>
+                            <h2 class="text-3xl font-black text-slate-800 leading-tight">${escapeHTML(currentBoard.clues[sessionData.currentClueIndex])}</h2>
                         </div>
                         <div class="flex justify-center gap-3">
                             ${sessionData.currentClueIndex < 4 ? `<button onclick="nextClue()" class="px-6 py-2 bg-slate-100 border border-slate-300 hover:bg-slate-200 text-slate-700 font-bold rounded-lg transition text-sm shadow-sm">Nästa ledtråd</button>` : ''}
@@ -814,12 +793,12 @@
                                 const expectedCount = teamPlayers.length;
                                 // TILLAGT: escapeHTML på hover-verktygstipset
                                 const missing = escapeHTML(teamPlayers.filter(p => !p.answers?.[sessionData.currentBoardIndex]?.locked).map(p=>p.name).join(', '));
-                                
+
                                 const fillRatio = expectedCount ? (lockedCount / expectedCount) * 100 : 0;
                                 const isDone = lockedCount === expectedCount && expectedCount > 0;
-                                
+
                                 return `
-                                    <div title="${missing ? 'Väntar på: ' + missing : 'Laget är klart/Fullt'}" 
+                                    <div title="${missing ? 'Väntar på: ' + missing : 'Laget är klart/Fullt'}"
                                          class="relative overflow-hidden p-3 rounded-lg border border-slate-200 shadow-sm cursor-help"
                                          style="background: linear-gradient(to top, ${team.color}33 ${fillRatio}%, white ${fillRatio}%)">
                                         <div class="relative z-10">
@@ -838,7 +817,7 @@
                 html += `
                     <div class="text-center mb-8">
                         <p class="text-slate-400 font-bold uppercase text-xs mb-1">Rätt svar var</p>
-                        <h2 class="text-4xl font-black text-emerald-600 mb-6">${correctAns}</h2>
+                        <h2 class="text-4xl font-black text-emerald-600 mb-6">${escapeHTML(correctAns)}</h2>
                         <button onclick="nextQuestion()" class="px-8 py-3 bg-slate-900 hover:bg-slate-800 text-white font-bold rounded-lg shadow-md transition">Gå vidare till nästa</button>
                     </div>
 
@@ -850,15 +829,15 @@
                                     <h4 class="font-black text-sm mb-2" style="color: ${team.color}">${team.name}</h4>
                                     <div class="space-y-2">
                                         ${teamPlayers.map(p => {
-                                            const ans = p.answers?.[sessionData.currentBoardIndex];
+                                            const ans = grade(p.answers?.[sessionData.currentBoardIndex], correctAns);
                                             // TILLAGT: escapeHTML på elevnamnet
                                             if(!ans) return `<div class="text-xs text-slate-400 flex justify-between bg-slate-50 p-2 border border-slate-100 rounded"><span class="font-bold">${escapeHTML(p.name)}</span> Inget svar</div>`;
-                                            
+
                                             let actions = '';
                                             if(ans.correct === true) actions = `<span class="text-emerald-600 font-bold px-2">+${ans.points}p</span>`;
                                             else if(ans.correct === false && ans.status !== 'minus') actions = `<span class="text-red-500 font-bold px-2">0p</span>`;
                                             else if(ans.status === 'minus') actions = `<span class="text-slate-800 font-bold px-2">-5p</span>`;
-                                            
+
                                             // Knappar för läraren att korrigera
                                             actions += `
                                                 <div class="flex gap-1 ml-2 border-l border-slate-200 pl-2">

@@ -1,6 +1,7 @@
+import { ensureUser } from './connection.js';
 import { initializeApp } from "https://www.gstatic.com/firebasejs/12.10.0/firebase-app.js";
-import { getFirestore, doc, setDoc, getDoc, writeBatch } from "https://www.gstatic.com/firebasejs/12.10.0/firebase-firestore.js";
-import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/12.10.0/firebase-auth.js";
+import { getFirestore, doc, getDoc, runTransaction } from "https://www.gstatic.com/firebasejs/12.10.0/firebase-firestore.js";
+import { getAuth } from "https://www.gstatic.com/firebasejs/12.10.0/firebase-auth.js";
 import { getFunctions } from "https://www.gstatic.com/firebasejs/12.10.0/firebase-functions.js";
 import { initializeAppCheck, ReCaptchaV3Provider } from "https://www.gstatic.com/firebasejs/12.10.0/firebase-app-check.js";
 
@@ -40,22 +41,9 @@ export const auth = getAuth(app);
 // Region must match the deployed Cloud Function (functions/index.js -> REGION).
 export const functions = getFunctions(app, "europe-west1");
 
-// Den nya, smarta Auth-hanteraren
-export const authReady = new Promise((resolve, reject) => {
-    onAuthStateChanged(auth, (user) => { 
-        if (user) {
-            // Om Firebase hittar din sparade Google-inlogg ELLER om en anonym nyss skapades
-            resolve(user); 
-        } else {
-            // Om webbläsaren är helt tom på inloggningar, logga in tyst som anonym
-            signInAnonymously(auth).catch(err => {
-                console.error("Anonymous auth failed:", err);
-                window.showToast(`Auth-fel: ${err.code || err.message}`, "❌");
-            });
-        }
-    });
-    setTimeout(() => reject(new Error("Auth timeout")), 10000);
-});
+const ensureAuth = () => ensureUser(auth);
+export const authReady = ensureAuth();
+authReady.catch(error => console.warn('Kunde inte logga in vid sidstart', error));
 
 export function escapeHTML(str) {
     if (!str) return '';
@@ -114,21 +102,19 @@ async function loadDefaultPackages() {
                     const packages = Array.isArray(data) ? data : [data];
                     
                     packages.forEach(pkg => {
-                        if (pkg.title && pkg.boards) {
+                        if (pkg.title && pkg.boards && findIdenticalBoardIndex(pkg) < 0) {
                             boards.push(pkg);
                             newlyImported = true;
                         }
                     });
                     imported.push(file); 
                 }
-            } catch (e) {}
+            } catch (e) { console.warn("Kunde inte hämta startpaket", file, e); }
         }
     }
 
-    if (newlyImported) {
-        saveBoards(); 
-        localStorage.setItem(DEFAULTS_KEY, JSON.stringify(imported));
-    }
+    if (newlyImported) saveBoards();
+    localStorage.setItem(DEFAULTS_KEY, JSON.stringify(imported));
 }
 
 function packetFingerprint(b) {
@@ -169,7 +155,6 @@ async function checkSharedLink() {
     if (shareId) {
         window.showToast("Hämtar delat spelbräde...", "⏳");
         try {
-            await authReady;
             const docRef = doc(db, "shared_boards", shareId);
             const docSnap = await getDoc(docRef);
 
@@ -190,11 +175,10 @@ async function checkSharedLink() {
                 window.showToast("Delningslänken är ogiltig eller har gått ut.", "❌");
             }
         } catch(e) {
-            window.showToast("Nätverksfel vid hämtning av paket.", "❌");
-        } finally {
-            const newUrl = window.location.origin + window.location.pathname;
-            window.history.replaceState({}, document.title, newUrl);
+            window.showToast("Kunde inte hämta paketet. Ladda om sidan för att försöka igen.", "❌");
+            return;
         }
+        window.history.replaceState({}, document.title, window.location.pathname);
     }
 }
 
@@ -374,24 +358,33 @@ window.copyJson = () => {
 window.copyShareLink = async () => {
     if(!boardToExport) return;
     const btn = document.getElementById('btnShareLink');
+    if (btn.disabled) return;
+    btn.disabled = true;
+    const board = boardToExport;
     const originalText = btn.innerHTML;
     btn.innerHTML = "Skapar länk...";
 
     try {
-        await authReady;
+        await ensureAuth();
         const shareId = Math.random().toString(36).substring(2, 10);
-        await setDoc(doc(db, "shared_boards", shareId), boardToExport);
+        // Köa inte en osynlig delning om nätet försvinner.
+        await runTransaction(db, async tx => {
+            tx.set(doc(db, "shared_boards", shareId), board);
+        });
         
         const basePath = window.location.pathname;
         const link = `${window.location.origin}${basePath}?share=${shareId}`;
         
-        navigator.clipboard.writeText(link);
+        if (board !== boardToExport) return;
+        try { await navigator.clipboard.writeText(link); }
+        catch { prompt('Kopiera delningslänken:', link); return; }
         window.showToast("Länken kopierades till urklipp!", "🔗");
         window.closeExportModal();
     } catch (e) {
         console.error(e);
         window.showToast("Kunde inte spara brädet till molnet.", "❌");
     } finally {
+        btn.disabled = false;
         btn.innerHTML = originalText;
     }
 };
@@ -592,38 +585,46 @@ window.deleteBoard = (index) => {
 // ==========================================
 // STARTA SESSION
 // ==========================================
+let starting = false;
 window.startSession = async (index, selectedBoard = boards[index]) => {
-    if (quickStart) rememberQuickPackage(selectedBoard);
-    const pin = Math.floor(1000 + Math.random() * 9000).toString();
-
-    const publicBoards = selectedBoard.boards.map(b => ({ clues: b.clues }));
-    const secretAnswers = selectedBoard.boards.map(b => b.answer);
-
+    if (starting) return;
+    starting = true;
     try {
-        await authReady;
-
-        const sessionData = {
-            creatorUid: auth.currentUser.uid,
-            gameState: "lobby",
-            boards: publicBoards,
-            currentBoardIndex: 0,
-            currentClueIndex: 0,
-            teams: [],
+        if (!selectedBoard?.boards?.length || selectedBoard.boards.some(b =>
+            !Array.isArray(b.clues) || b.clues.length !== 5 || b.answer == null)) {
+            throw new Error('Varje fråga behöver fem ledtrådar och ett facit.');
+        }
+        if (quickStart) rememberQuickPackage(selectedBoard);
+        const user = await ensureAuth();
+        const session = {
+            creatorUid: user.uid, gameState: 'lobby', revision: 0,
+            boards: selectedBoard.boards.map(b => ({ clues: b.clues })),
+            currentBoardIndex: 0, currentClueIndex: 0, teams: [], roster: {},
             createdAt: new Date().toISOString()
         };
-
-        const batch = writeBatch(db);
-        batch.set(doc(db, "sessions", pin), sessionData);
-        batch.set(doc(db, "sessions", pin, "private", "answers"), { answers: secretAnswers });
-        await batch.commit();
-
-        localStorage.setItem(`pa_sparet_admin_${pin}`, 'true');
-        if (quickStart) location.replace('host.html?session='+pin);
-        else window.location.href = 'host.html?session='+pin;
+        const answers = selectedBoard.boards.map(b => b.answer);
+        for (let attempt = 0; attempt < 5; attempt++) {
+            const pin = String(Math.floor(1000 + Math.random() * 9000));
+            const ref = doc(db, 'sessions', pin);
+            const created = await runTransaction(db, async tx => {
+                if ((await tx.get(ref)).exists()) return false;
+                tx.set(ref, session);
+                tx.set(doc(ref, 'private', 'answers'), { answers });
+                return true;
+            });
+            if (!created) continue;
+            localStorage.setItem(`pa_sparet_admin_${pin}`, session.createdAt);
+            const link = 'host.html?session=' + pin + '&game=' + encodeURIComponent(session.createdAt);
+            if (quickStart) location.replace(link);
+            else window.location.href = link;
+            return;
+        }
+        throw new Error('Ingen ledig PIN-kod hittades. Försök igen.');
     } catch (error) {
-        if(quickStart) throw error;
-        console.error("startSession error:", error);
-        window.showToast(`Fel: ${error.code || error.message}`, "❌");
+        starting = false;
+        if (quickStart) throw error;
+        console.error('Fel vid spelstart', error);
+        window.showToast(`Kunde inte starta spelet. ${error.code || error.message}`, '❌');
     }
 };
 
